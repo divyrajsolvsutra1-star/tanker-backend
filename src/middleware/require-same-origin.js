@@ -1,4 +1,4 @@
-import { env } from "../config/env.js";
+import { isAllowedOrigin } from "../config/env.js";
 
 const SAFE_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
@@ -7,7 +7,8 @@ export function requireSameOrigin(req, res, next) {
     return next();
   }
 
-  if (!env.corsOrigins.includes(req.get("origin"))) {
+  const origin = req.get("origin");
+  if (origin && !isAllowedOrigin(origin)) {
     return res.status(403).json({ error: "Request origin is not allowed." });
   }
 
