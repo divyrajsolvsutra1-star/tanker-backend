@@ -33,6 +33,7 @@ import {
   createCashBankTransfer,
   listSalaryTransactions,
   getEmployeeSalaryLedger,
+  getBankAccountSummaries,
 } from "../controllers/finance.controller.js";
 import {
   listExpenses,
@@ -200,6 +201,7 @@ router.use(requireDatabase, requireAuth);
   router.post("/accounting/vouchers", requirePermission("accounting", "create"), createJournalVoucher);
   router.post("/accounting/vouchers/:id/reverse", requirePermission("accounting", "update"), reverseJournalVoucher);
 
+  router.get("/cash-bank/account-summaries", requirePermission("cashBank", "read"), getBankAccountSummaries);
   router.get("/cash-bank/transactions", requirePermission("cashBank", "read"), listCashBankTransactions);
   router.post("/cash-bank/transactions", requirePermission("cashBank", "create"), createCashBankTransfer);
 

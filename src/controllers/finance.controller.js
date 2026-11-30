@@ -4,6 +4,7 @@ import { WashEntry } from "../models/wash-entry.model.js";
 import { Customer } from "../models/customer.model.js";
 import { Account, Journal } from "../models/accounting.model.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
+import { BankAccount } from "../models/bank-account.model.js";
 import { SalaryTransaction } from "../models/salary.model.js";
 import { Employee } from "../models/employee.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
@@ -261,6 +262,93 @@ export async function listCashBankTransactions(req,res,next){
     const items=await CashBankTransaction.find(filter).populate("fromAccountId toAccountId").sort({transactionDate:-1}).lean();
     res.json({items});
   } catch(error){next(error);}
+}
+
+/**
+ * Human labels for where money came from or went to, derived from the
+ * reference that created the cash/bank transaction.
+ */
+const MOVEMENT_SOURCE_LABELS = {
+  WashEntry: "Wash collections",
+  LedgerPayment: "Customer payments",
+  SalaryTransaction: "Salary & advances",
+  Expense: "Expenses",
+  CashBankTransaction: "Transfers",
+};
+
+function movementLabel(tx) {
+  if (!tx.referenceType) return "Transfers";
+  return MOVEMENT_SOURCE_LABELS[tx.referenceType] ?? tx.referenceType;
+}
+
+/**
+ * Per bank account: opening balance, every rupee in and out grouped by what
+ * caused it, and the resulting closing balance.
+ */
+export async function getBankAccountSummaries(req, res, next) {
+  try {
+    const accounts = await BankAccount.find().sort({ bankName: 1, accountName: 1 }).lean();
+    const accountIds = accounts.map((a) => a._id);
+    const transactions = await CashBankTransaction.find({
+      $or: [{ toAccountId: { $in: accountIds } }, { fromAccountId: { $in: accountIds } }],
+    })
+      .sort({ transactionDate: -1 })
+      .lean();
+
+    const items = accounts.map((account) => {
+      const id = String(account._id);
+      const inflows = new Map();
+      const outflows = new Map();
+      let totalIn = 0;
+      let totalOut = 0;
+      const recent = [];
+
+      for (const tx of transactions) {
+        const isIn = String(tx.toAccountId ?? "") === id;
+        const isOut = String(tx.fromAccountId ?? "") === id;
+        if (!isIn && !isOut) continue;
+
+        const label = movementLabel(tx);
+        const bucket = isIn ? inflows : outflows;
+        bucket.set(label, (bucket.get(label) ?? 0) + tx.amount);
+        if (isIn) totalIn += tx.amount;
+        else totalOut += tx.amount;
+
+        if (recent.length < 10) {
+          recent.push({
+            date: tx.transactionDate,
+            description: tx.description,
+            source: label,
+            direction: isIn ? "in" : "out",
+            amount: tx.amount,
+          });
+        }
+      }
+
+      const toSorted = (map) =>
+        [...map.entries()].map(([source, amount]) => ({ source, amount })).sort((a, b) => b.amount - a.amount);
+
+      return {
+        ...account,
+        totalIn,
+        totalOut,
+        closingBalance: Number(account.openingBalance || 0) + totalIn - totalOut,
+        inflows: toSorted(inflows),
+        outflows: toSorted(outflows),
+        recent,
+      };
+    });
+
+    res.json({
+      items,
+      totals: {
+        openingBalance: items.reduce((sum, a) => sum + Number(a.openingBalance || 0), 0),
+        totalIn: items.reduce((sum, a) => sum + a.totalIn, 0),
+        totalOut: items.reduce((sum, a) => sum + a.totalOut, 0),
+        closingBalance: items.reduce((sum, a) => sum + a.closingBalance, 0),
+      },
+    });
+  } catch (error) { next(error); }
 }
 
 const TRANSFER_TYPES = ["cash_to_bank","bank_to_cash","bank_to_bank"];
