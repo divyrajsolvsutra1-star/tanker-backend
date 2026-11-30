@@ -13,6 +13,17 @@ const LEGACY_ROLES = [
   { role: "washer", name: "Washer / Employee" },
 ];
 
+/**
+ * Owner / Admin is built in: it holds every permission implicitly and has no
+ * editable RolePermission record. It is reported to clients so they can list
+ * and label it without hard-coding the name.
+ */
+export const OWNER_ROLE = Object.freeze({
+  role: "owner_admin",
+  name: "Owner / Admin",
+  system: true,
+});
+
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
@@ -128,10 +139,13 @@ export async function getRolePermissions(_req, res, next) {
     return res.json({
       modules: PERMISSION_MODULES,
       actions: PERMISSION_ACTIONS,
+      // The built-in owner role, so clients can label it without hard-coding.
+      ownerRole: OWNER_ROLE,
       roles: policies.map((policy) => ({
         role: policy.role,
         name: displayRoleName(policy),
         permissions: plainPermissions(policy.permissions),
+        system: false,
       })),
     });
   } catch (error) {
