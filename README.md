@@ -52,7 +52,7 @@ Remove-Item Env:\ALLOW_REMOTE_DEMO_SEED
 Never enable remote demo seeding for production. For a remote production
 database, use the invitation-only `create-owner` workflow above.
 
-- `admin@tanker.local` / `Admin@123456`
+- `admin@tanker.local` / `Admin@123`
 - `manager@tanker.local` / `Manager@123456`
 - `operator@tanker.local` / `Operator@123456`
 - `accountant@tanker.local` / `Accountant@123456`

@@ -5,7 +5,7 @@ import { RolePermission } from "../models/role-permission.model.js";
 import { hashPassword, verifyPassword } from "../utils/security.js";
 
 const demoUsers = [
-  { email: "admin@tanker.local", password: "Admin@123456", role: "owner_admin", displayName: "Owner Admin" },
+  { email: "admin@tanker.local", password: "Admin@123", role: "owner_admin", displayName: "Owner Admin" },
   { email: "manager@tanker.local", password: "Manager@123456", role: "manager", displayName: "Manager User" },
   { email: "operator@tanker.local", password: "Operator@123456", role: "entry_operator", displayName: "Entry Operator" },
   { email: "accountant@tanker.local", password: "Accountant@123456", role: "accountant", displayName: "Accountant User" },
