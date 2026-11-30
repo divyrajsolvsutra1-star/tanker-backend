@@ -2,6 +2,11 @@ import { env } from "../config/env.js";
 import { AuthSession } from "../models/auth-session.model.js";
 import { User } from "../models/user.model.js";
 import {
+  RolePermission,
+  PERMISSION_MODULES,
+  PERMISSION_ACTIONS,
+} from "../models/role-permission.model.js";
+import {
   clearSessionCookie,
   setSessionCookie,
 } from "../middleware/auth.js";
@@ -27,6 +32,23 @@ function publicUser(user) {
   };
 }
 
+/**
+ * The effective permission map the signed-in user's UI should render against.
+ * Owner/Admin implicitly holds every action on every module.
+ */
+async function effectivePermissions(user) {
+  if (user.role === "owner_admin" || user.role === "admin") {
+    // "view" and "read" are kept alongside the current action names so role
+    // records still holding the older "read" action keep resolving.
+    const allActions = [...new Set([...PERMISSION_ACTIONS, "view", "read"])];
+    return Object.fromEntries(PERMISSION_MODULES.map((moduleName) => [moduleName, allActions]));
+  }
+  const policy = await RolePermission.findOne({ role: user.role }).lean();
+  const permissions = policy?.permissions;
+  if (!permissions) return {};
+  return permissions instanceof Map ? Object.fromEntries(permissions) : permissions;
+}
+
 async function createSession(user, res) {
   const token = createOpaqueToken();
   const expiresAt = new Date(Date.now() + env.sessionDurationMs);
@@ -38,7 +60,11 @@ async function createSession(user, res) {
   });
   setSessionCookie(res, token);
 
-  return { user: publicUser(user), expiresAt: expiresAt.toISOString() };
+  return {
+    user: publicUser(user),
+    permissions: await effectivePermissions(user),
+    expiresAt: expiresAt.toISOString(),
+  };
 }
 
 export async function login(req, res, next) {
@@ -144,8 +170,15 @@ export async function changeOwnPassword(req, res, next) {
   }
 }
 
-export async function getCurrentUser(req, res) {
-  return res.json({ user: publicUser(req.auth) });
+export async function getCurrentUser(req, res, next) {
+  try {
+    return res.json({
+      user: publicUser(req.auth),
+      permissions: await effectivePermissions(req.auth),
+    });
+  } catch (error) {
+    return next(error);
+  }
 }
 
 export async function logout(req, res, next) {

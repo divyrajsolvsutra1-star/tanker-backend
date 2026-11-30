@@ -79,28 +79,56 @@ export async function requireAuth(req, res, next) {
 }
 
 export function requireOwnerAdmin(req, res, next) {
-  if (req.auth?.role !== "owner_admin") {
+  if (req.auth?.role !== "owner_admin" && req.auth?.role !== "admin") {
     return res.status(403).json({ error: "Owner/Admin permission required." });
   }
 
   return next();
 }
 
-export async function hasPermission(auth, moduleName, action) {
-  if (auth?.role === "owner_admin") return true;
+async function moduleActions(auth, moduleName) {
   const policy = await RolePermission.findOne({ role: auth?.role }).lean();
   const permissions = policy?.permissions;
-  const actions =
-    permissions instanceof Map
-      ? permissions.get(moduleName) ?? []
-      : permissions?.[moduleName] ?? [];
+  return permissions instanceof Map
+    ? permissions.get(moduleName) ?? []
+    : permissions?.[moduleName] ?? [];
+}
+
+export async function hasPermission(auth, moduleName, action) {
+  if (auth?.role === "owner_admin" || auth?.role === "admin") return true;
+  const actions = await moduleActions(auth, moduleName);
+  if (action === "read") {
+    return actions.includes("view_global") || actions.includes("view_own") || actions.includes("read");
+  }
   return actions.includes(action);
+}
+
+/**
+ * Resolves how much of a module the signed-in user may see.
+ * Returns "global" (all records), "own" (only records they created) or null.
+ */
+export async function getViewScope(auth, moduleName) {
+  if (auth?.role === "owner_admin" || auth?.role === "admin") return "global";
+  const actions = await moduleActions(auth, moduleName);
+  if (actions.includes("view_global") || actions.includes("read")) return "global";
+  if (actions.includes("view_own")) return "own";
+  return null;
+}
+
+/** Mongo filter fragment that narrows a query to the user's own records. */
+export function ownershipFilter(scope, auth) {
+  return scope === "own" ? { createdBy: auth?._id } : {};
 }
 
 export function requirePermission(moduleName, action) {
   return async function permissionMiddleware(req, res, next) {
     try {
-      if (await hasPermission(req.auth, moduleName, action)) return next();
+      if (await hasPermission(req.auth, moduleName, action)) {
+        if (action === "read") {
+          req.viewScope = await getViewScope(req.auth, moduleName);
+        }
+        return next();
+      }
       return res.status(403).json({ error: "Permission denied." });
     } catch (error) {
       return next(error);

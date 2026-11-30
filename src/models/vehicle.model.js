@@ -18,7 +18,8 @@ const vehicleSchema = new mongoose.Schema({
     maxlength: 10,
     validate: { validator: isValidMobile, message: "Driver mobile number must be exactly 10 digits (starting 6-9)." },
   },
-  status: { type: String, enum: ["active", "inactive"], default: "active" }
+  status: { type: String, enum: ["active", "inactive"], default: "active" },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });
 
 vehicleSchema.pre("validate", function () {

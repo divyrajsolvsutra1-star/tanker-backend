@@ -158,6 +158,67 @@ export async function getSalaryRegister(req,res,next){
   }catch(error){next(error);}
 }
 
+export async function listSalaryTransactions(req,res,next){
+  try{
+    const filter={};
+    if(req.query.employeeId) filter.employeeId=req.query.employeeId;
+    if(req.query.month) filter.month=req.query.month;
+    if(req.query.type) filter.type=req.query.type;
+    if(req.query.paymentMethod) filter.paymentMethod=req.query.paymentMethod;
+    if(req.query.from||req.query.to){filter.paymentDate={};if(req.query.from)filter.paymentDate.$gte=new Date(req.query.from);if(req.query.to)filter.paymentDate.$lte=new Date(req.query.to);}
+    const items=await SalaryTransaction.find(filter)
+      .populate("employeeId","name mobileNumber monthlySalary")
+      .populate("bankAccountId","bankName accountName")
+      .populate("createdBy","displayName")
+      .sort({paymentDate:-1})
+      .lean();
+    res.json({
+      items,
+      totals:{
+        advances:items.filter((t)=>t.type==="advance").reduce((sum,t)=>sum+t.amount,0),
+        paid:items.filter((t)=>t.type==="salary").reduce((sum,t)=>sum+t.amount,0),
+        cash:items.filter((t)=>t.paymentMethod==="cash").reduce((sum,t)=>sum+t.amount,0),
+        bank:items.filter((t)=>t.paymentMethod==="bank").reduce((sum,t)=>sum+t.amount,0),
+      },
+    });
+  }catch(error){next(error);}
+}
+
+export async function getEmployeeSalaryLedger(req,res,next){
+  try{
+    const employee=await Employee.findById(req.params.employeeId).lean();
+    if(!employee)throw httpError(404,"Employee not found.");
+    const filter={employeeId:employee._id};
+    if(req.query.month) filter.month=req.query.month;
+    const transactions=await SalaryTransaction.find(filter)
+      .populate("bankAccountId","bankName accountName")
+      .populate("createdBy","displayName")
+      .sort({paymentDate:1})
+      .lean();
+
+    const byMonth=new Map();
+    for(const tx of transactions){
+      const bucket=byMonth.get(tx.month)||{month:tx.month,advances:0,paid:0,transactions:[]};
+      if(tx.type==="advance") bucket.advances+=tx.amount; else bucket.paid+=tx.amount;
+      bucket.transactions.push(tx);
+      byMonth.set(tx.month,bucket);
+    }
+    const months=[...byMonth.values()]
+      .map((bucket)=>({...bucket,monthlySalary:employee.monthlySalary,remaining:Math.max(0,employee.monthlySalary-bucket.advances-bucket.paid)}))
+      .sort((a,b)=>b.month.localeCompare(a.month));
+
+    res.json({
+      employee,
+      months,
+      transactions,
+      totals:{
+        advances:transactions.filter((t)=>t.type==="advance").reduce((sum,t)=>sum+t.amount,0),
+        paid:transactions.filter((t)=>t.type==="salary").reduce((sum,t)=>sum+t.amount,0),
+      },
+    });
+  }catch(error){next(error);}
+}
+
 export async function createSalaryTransaction(req,res,next){
   try{
     await ensureDefaultAccounts();

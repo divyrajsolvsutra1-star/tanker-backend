@@ -10,7 +10,7 @@ import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { Employee } from "../models/employee.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
-import { hasPermission } from "../middleware/auth.js";
+import { hasPermission, ownershipFilter } from "../middleware/auth.js";
 import { getCustomerOutstanding } from "../utils/customer-outstanding.js";
 
 const CREDIT_PERIOD_DAYS_BY_TERM = { immediate: 0, "15_days": 15, "30_days": 30, other: 0 };
@@ -63,7 +63,7 @@ export async function listWashEntries(req, res, next) {
   try {
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(100, Number(req.query.limit) || 20);
-    const filter = {};
+    const filter = { ...ownershipFilter(req.viewScope, req.auth) };
     for (const key of ["customerId","vehicleId","washTypeId","status","paymentType","paymentMethod"]) {
       if (req.query[key]) filter[key] = req.query[key];
     }
@@ -111,11 +111,16 @@ export async function createWashEntry(req, res, next) {
     }
 
     const companyRate = washType.rates?.find((rate) => String(rate.customerId) === String(customer._id));
-    const fetchedRate = Number(companyRate?.amount ?? washType.baseRate ?? 0);
-    const savedRate = body.savedRate !== undefined ? Number(body.savedRate) : fetchedRate;
+    // A rate is only "configured" when a company rate or a base rate exists.
+    const configuredRate = companyRate?.amount ?? (washType.baseRate > 0 ? washType.baseRate : undefined);
+    const hasConfiguredRate = configuredRate !== undefined;
+    const savedRate = body.savedRate !== undefined ? Number(body.savedRate) : Number(configuredRate ?? 0);
     if (!Number.isFinite(savedRate) || savedRate < 0) throw httpError(400, "A valid wash rate is required.");
 
-    const isOverride = Math.abs(savedRate - fetchedRate) > 0.001;
+    // Typing a price when none is configured is not an override - there is no
+    // agreed rate to deviate from. An override is deviating from a rate that
+    // the business has actually set up.
+    const isOverride = hasConfiguredRate && Math.abs(savedRate - Number(configuredRate)) > 0.001;
     if (isOverride) {
       if (!(await hasPermission(req.auth, "washEntries", "approve"))) {
         throw httpError(403, "Only a Manager or Owner/Admin may override the configured wash rate.");
@@ -214,6 +219,73 @@ export async function createWashEntry(req, res, next) {
     }
 
     res.status(201).json({ item });
+  } catch (error) { next(error); }
+}
+
+/**
+ * Edits the operational details of a wash entry. Money and accounting are
+ * deliberately NOT editable here: changing the rate or payment type after a
+ * journal has been posted would silently desynchronise the books. Those need a
+ * cancellation (which reverses the journal) and a fresh entry.
+ */
+export async function updateWashEntry(req, res, next) {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw httpError(400, "Wash entry ID is invalid.");
+    const item = await WashEntry.findById(req.params.id);
+    if (!item) throw httpError(404, "Wash entry not found.");
+    if (item.status === "cancelled") throw httpError(409, "Cancelled wash entries cannot be edited.");
+
+    const body = req.body ?? {};
+    const locked = ["savedRate", "paymentType", "paymentMethod", "bankAccountId", "customerId", "washTypeId"];
+    const changedLockedField = locked.find(
+      (field) => body[field] !== undefined && String(body[field]) !== String(item[field] ?? ""),
+    );
+    if (changedLockedField) {
+      throw httpError(
+        400,
+        "Charge, payment and customer details cannot be edited once the entry is posted. Cancel this entry and create a new one instead.",
+      );
+    }
+
+    const before = item.toObject();
+
+    if (body.vehicleId !== undefined && String(body.vehicleId) !== String(item.vehicleId)) {
+      const vehicle = await Vehicle.findById(body.vehicleId);
+      if (!vehicle) throw httpError(404, "Vehicle not found.");
+      if (String(vehicle.customerId) !== String(item.customerId)) {
+        throw httpError(400, "Vehicle does not belong to this entry's customer.");
+      }
+      item.vehicleId = vehicle._id;
+    }
+
+    if (Array.isArray(body.employeeIds)) {
+      const unique = [...new Set(body.employeeIds.map(String))];
+      if (unique.length) {
+        const employeeCount = await Employee.countDocuments({ _id: { $in: unique }, status: "active" });
+        if (employeeCount !== unique.length) {
+          throw httpError(400, "One or more assigned employees are invalid or inactive.");
+        }
+      }
+      item.employeeIds = unique;
+    }
+
+    if (body.driverName !== undefined) item.driverName = body.driverName;
+    if (body.driverMobileNumber !== undefined) item.driverMobileNumber = body.driverMobileNumber;
+
+    await item.save();
+    await AuditLog.create({
+      userId: req.auth?._id,
+      action: "update",
+      entityType: "WashEntry",
+      entityId: item._id,
+      changes: { before, after: item.toObject() },
+      ipAddress: req.ip,
+    });
+
+    const populated = await WashEntry.findById(item._id)
+      .populate("customerId vehicleId washTypeId employeeIds")
+      .lean();
+    res.json({ item: populated });
   } catch (error) { next(error); }
 }
 

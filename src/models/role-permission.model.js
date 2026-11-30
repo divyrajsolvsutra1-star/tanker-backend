@@ -1,7 +1,8 @@
 import mongoose from "mongoose";
 
+// Dashboard is intentionally absent: it is a read-only summary available to
+// every signed-in user and is not permission-controlled.
 export const PERMISSION_MODULES = [
-  "dashboard",
   "customers",
   "vehicles",
   "washTypesRates",
@@ -12,15 +13,22 @@ export const PERMISSION_MODULES = [
   "cashBank",
   "expenses",
   "employees",
+  "salary",
   "accounting",
   "reports",
   "userManagement",
   "auditLogs",
-  "backups",
 ];
 
+/**
+ * `view_global` sees every record in the module; `view_own` sees only records
+ * the signed-in user created. They are mutually exclusive - `view_global` wins
+ * when both are granted.
+ */
+export const VIEW_ACTIONS = ["view_global", "view_own"];
+
 export const PERMISSION_ACTIONS = [
-  "read",
+  ...VIEW_ACTIONS,
   "create",
   "update",
   "delete",

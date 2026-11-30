@@ -8,6 +8,8 @@ const salaryTransactionSchema = new mongoose.Schema({
   paymentDate: { type: Date, default: Date.now },
   paymentMethod: { type: String, enum: ["cash","bank"], required: true },
   bankAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "BankAccount" },
+  note: { type: String, trim: true, maxlength: 500 },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });
+salaryTransactionSchema.index({ employeeId: 1, month: 1, paymentDate: -1 });
 export const SalaryTransaction = mongoose.models.SalaryTransaction ?? mongoose.model("SalaryTransaction", salaryTransactionSchema);

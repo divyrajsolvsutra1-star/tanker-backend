@@ -19,6 +19,7 @@ import {
   deleteWashEntry,
   listWashEntries,
   updateWashStatus,
+  updateWashEntry,
 } from "../controllers/wash.controller.js";
 import { getDashboard } from "../controllers/dashboard.controller.js";
 import {
@@ -30,6 +31,8 @@ import {
   listAccounting,
   listCashBankTransactions,
   createCashBankTransfer,
+  listSalaryTransactions,
+  getEmployeeSalaryLedger,
 } from "../controllers/finance.controller.js";
 import {
   listExpenses,
@@ -51,6 +54,23 @@ import {
   getWashTypeWiseReport,
   getCustomerWiseReport
 } from "../controllers/reports.controller.js";
+import {
+  getCashFlowStatement,
+  getVoucherRegister,
+  getVehicleHistoryReport,
+  getEmployeeWorkReport,
+  getOverdueReport,
+  getCollectionReport,
+} from "../controllers/reports-extra.controller.js";
+import {
+  listAccounts,
+  createAccount,
+  updateAccount,
+  removeAccount,
+  listJournals,
+  createJournalVoucher,
+  reverseJournalVoucher,
+} from "../controllers/accounting.controller.js";
 import { exportReport, listExportFormats } from "../controllers/export.controller.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
@@ -67,7 +87,8 @@ router.use(requireDatabase, requireAuth);
     router.delete(`${path}/:id`, requirePermission(moduleName, "delete"), overrides.remove || c.remove);
   }
 
-  router.get("/dashboard", requirePermission("dashboard", "read"), getDashboard);
+  // Dashboard is a read-only summary available to every signed-in user.
+  router.get("/dashboard", getDashboard);
   addCrud(
     "/customers",
     Customer,
@@ -157,6 +178,7 @@ router.use(requireDatabase, requireAuth);
       res.json({ item });
     } catch (error) { next(error); }
   });
+  router.put("/wash-entries/:id", requirePermission("washEntries", "update"), updateWashEntry);
   router.patch("/wash-entries/:id/status", requirePermission("washStatuses", "update"), updateWashStatus);
   router.delete("/wash-entries/:id", requirePermission("washEntries", "delete"), deleteWashEntry);
 
@@ -164,10 +186,19 @@ router.use(requireDatabase, requireAuth);
   router.post("/ledger/payments", requirePermission("customerLedger", "create"), createCustomerPayment);
   router.get("/ledger/:customerId", requirePermission("customerLedger", "read"), getCustomerLedger);
 
-  router.get("/salary/register", requirePermission("employees", "read"), getSalaryRegister);
-  router.post("/salary/transactions", requirePermission("employees", "create"), createSalaryTransaction);
+  router.get("/salary/register", requirePermission("salary", "read"), getSalaryRegister);
+  router.get("/salary/transactions", requirePermission("salary", "read"), listSalaryTransactions);
+  router.get("/salary/ledger/:employeeId", requirePermission("salary", "read"), getEmployeeSalaryLedger);
+  router.post("/salary/transactions", requirePermission("salary", "create"), createSalaryTransaction);
 
   router.get("/accounting", requirePermission("accounting", "read"), listAccounting);
+  router.get("/accounting/accounts", requirePermission("accounting", "read"), listAccounts);
+  router.post("/accounting/accounts", requirePermission("accounting", "create"), createAccount);
+  router.put("/accounting/accounts/:id", requirePermission("accounting", "update"), updateAccount);
+  router.delete("/accounting/accounts/:id", requirePermission("accounting", "delete"), removeAccount);
+  router.get("/accounting/vouchers", requirePermission("accounting", "read"), listJournals);
+  router.post("/accounting/vouchers", requirePermission("accounting", "create"), createJournalVoucher);
+  router.post("/accounting/vouchers/:id/reverse", requirePermission("accounting", "update"), reverseJournalVoucher);
 
   router.get("/cash-bank/transactions", requirePermission("cashBank", "read"), listCashBankTransactions);
   router.post("/cash-bank/transactions", requirePermission("cashBank", "create"), createCashBankTransfer);
@@ -195,6 +226,12 @@ router.use(requireDatabase, requireAuth);
   router.get("/reports/expenses", requirePermission("reports", "read"), getExpenseReport);
   router.get("/reports/wash-type-wise", requirePermission("reports", "read"), getWashTypeWiseReport);
   router.get("/reports/customer-wise", requirePermission("reports", "read"), getCustomerWiseReport);
+  router.get("/reports/cash-flow", requirePermission("reports", "read"), getCashFlowStatement);
+  router.get("/reports/voucher-register", requirePermission("reports", "read"), getVoucherRegister);
+  router.get("/reports/vehicle-history", requirePermission("reports", "read"), getVehicleHistoryReport);
+  router.get("/reports/employee-work", requirePermission("reports", "read"), getEmployeeWorkReport);
+  router.get("/reports/overdue", requirePermission("reports", "read"), getOverdueReport);
+  router.get("/reports/collections", requirePermission("reports", "read"), getCollectionReport);
 
   router.post("/export", requirePermission("reports", "read"), exportReport);
   router.get("/export-formats", listExportFormats);

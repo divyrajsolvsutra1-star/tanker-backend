@@ -4,6 +4,7 @@ import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
+import { ownershipFilter } from "../middleware/auth.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
@@ -33,7 +34,7 @@ export async function listExpenses(req, res, next) {
   try {
     const page = Math.max(1, Number(req.query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-    const filter = {};
+    const filter = { ...ownershipFilter(req.viewScope, req.auth) };
     if (req.query.category) filter.category = req.query.category;
     if (req.query.status) filter.status = req.query.status;
     if (req.query.search) {

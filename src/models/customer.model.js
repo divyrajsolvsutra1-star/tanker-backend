@@ -24,7 +24,8 @@ const customerSchema = new mongoose.Schema({
   creditLimit: { type: Number, default: 0, min: 0 },
   creditPeriod: { type: Number, default: 0, min: 0 },
   paymentTerms: { type: String, enum: ["immediate", "15_days", "30_days", "other"], default: "immediate" },
-  status: { type: String, enum: ["active", "inactive"], default: "active" }
+  status: { type: String, enum: ["active", "inactive"], default: "active" },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });
 customerSchema.index({ name: "text", mobileNumber: 1, gstNumber: 1 });
 export const Customer = mongoose.models.Customer ?? mongoose.model("Customer", customerSchema);

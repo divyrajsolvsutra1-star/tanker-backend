@@ -12,7 +12,8 @@ const employeeSchema = new mongoose.Schema({
   address: { type: String, trim: true, maxlength: 500 },
   details: { type: String, trim: true, maxlength: 1000 },
   monthlySalary: { type: Number, default: 0, min: 0 },
-  status: { type: String, enum: ["active", "inactive"], default: "active" }
+  status: { type: String, enum: ["active", "inactive"], default: "active" },
+  createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });
 employeeSchema.index({ name: "text" });
 export const Employee = mongoose.models.Employee ?? mongoose.model("Employee", employeeSchema);

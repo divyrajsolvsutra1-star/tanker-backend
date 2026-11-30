@@ -21,7 +21,9 @@ export function validatePassword(password) {
 export async function hashPassword(password) {
   if (!validatePassword(password)) {
     throw Object.assign(
-      new Error("Password must be between 12 and 128 characters."),
+      new Error(
+        `Password must be between ${PASSWORD_MIN_LENGTH} and ${PASSWORD_MAX_LENGTH} characters.`,
+      ),
       { status: 400 },
     );
   }

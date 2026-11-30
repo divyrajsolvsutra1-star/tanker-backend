@@ -1,5 +1,6 @@
 import mongoose from "mongoose";
 import { AuditLog } from "../models/audit-log.model.js";
+import { ownershipFilter } from "../middleware/auth.js";
 
 function httpError(status, message) {
   return Object.assign(new Error(message), { status });
@@ -22,7 +23,7 @@ export function createCrudController(Model, searchFields = [], references = []) 
       try {
         const page = Math.max(1, Number(req.query.page) || 1);
         const limit = Math.min(100, Math.max(1, Number(req.query.limit) || 20));
-        const filter = {};
+        const filter = { ...ownershipFilter(req.viewScope, req.auth) };
         for (const key of ["status", "active", "customerType", "category", "paymentMode", "paymentType", "washTypeId", "vehicleId", "customerId"]) {
           if (req.query[key] !== undefined && req.query[key] !== "") {
             if (key === "active") filter[key] = req.query[key] === "true";
@@ -43,7 +44,7 @@ export function createCrudController(Model, searchFields = [], references = []) 
     },
     async get(req, res, next) {
       try {
-        const item = await Model.findById(req.params.id).populate(["customerId", "vehicleId", "washTypeId", "employeeIds", "accountId", "bankAccountId", "fromAccountId", "toAccountId"].filter((p) => Model.schema?.paths?.[p]).join(" ")).lean();
+        const item = await Model.findOne({ _id: req.params.id, ...ownershipFilter(req.viewScope, req.auth) }).populate(["customerId", "vehicleId", "washTypeId", "employeeIds", "accountId", "bankAccountId", "fromAccountId", "toAccountId"].filter((p) => Model.schema?.paths?.[p]).join(" ")).lean();
         if (!item) throw httpError(404, `${Model.modelName} not found.`);
         res.json({ item });
       } catch (error) { next(error); }
