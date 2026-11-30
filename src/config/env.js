@@ -22,11 +22,27 @@ export const env = Object.freeze({
 });
 
 export function isAllowedOrigin(origin) {
+  // Same-origin and non-browser clients (curl, server-to-server) send no Origin.
   if (!origin) return true;
   if (env.corsOrigins.includes(origin)) return true;
-  // Automatically allow any Vercel domain (production and preview branches)
-  if (/^https:\/\/[a-zA-Z0-9-._]+\.vercel\.app$/.test(origin)) return true;
-  // Automatically allow localhost and 127.0.0.1
-  if (/^http:\/\/localhost(:\d+)?$/.test(origin) || /^http:\/\/127\.0\.0\.1(:\d+)?$/.test(origin)) return true;
+
+  let hostname;
+  let protocol;
+  try {
+    ({ hostname, protocol } = new URL(origin));
+  } catch {
+    return false;
+  }
+
+  // Any Vercel deployment: production, preview branches and generated URLs.
+  if (protocol === "https:" && (hostname === "vercel.app" || hostname.endsWith(".vercel.app"))) {
+    return true;
+  }
+
+  // Local development on either protocol and any port.
+  if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") {
+    return true;
+  }
+
   return false;
 }

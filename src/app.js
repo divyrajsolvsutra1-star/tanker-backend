@@ -9,7 +9,13 @@ import apiRouter from "./routes/index.js";
 
 const app = express();
 
-app.use(helmet());
+app.use(
+  helmet({
+    // This is a JSON API consumed by a browser app on another origin, so the
+    // default "same-origin" policy would block those reads.
+    crossOriginResourcePolicy: { policy: "cross-origin" },
+  }),
+);
 app.use(
   cors({
     origin(origin, callback) {
@@ -17,6 +23,9 @@ app.use(
         callback(null, true);
         return;
       }
+      // Surfacing the rejected origin makes a misconfigured deployment obvious
+      // instead of showing up only as an opaque CORS error in the browser.
+      console.warn(`Blocked CORS request from disallowed origin: ${origin}`);
       callback(null, false);
     },
     credentials: true,

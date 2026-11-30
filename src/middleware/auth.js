@@ -14,30 +14,40 @@ function readSessionToken(req) {
   return sessionCookie?.slice(SESSION_COOKIE.length + 1) ?? null;
 }
 
-export function setSessionCookie(res, token) {
-  const attributes = [
-    `${SESSION_COOKIE}=${token}`,
-    "Path=/api",
-    "HttpOnly",
-    "SameSite=Lax",
-    `Max-Age=${Math.floor(env.sessionDurationMs / 1000)}`,
-  ];
+/**
+ * In production the API and the browser app are served from different sites
+ * (Render and Vercel), and a cross-site cookie is only sent when it carries
+ * `SameSite=None; Secure`. Locally both run on http://localhost, where
+ * `SameSite=None` would be rejected for not being Secure, so `Lax` is used.
+ */
+function sessionCookieAttributes() {
+  const attributes = ["Path=/api", "HttpOnly"];
+  if (env.nodeEnv === "production") {
+    attributes.push("SameSite=None", "Secure");
+  } else {
+    attributes.push("SameSite=Lax");
+  }
+  return attributes;
+}
 
-  if (env.nodeEnv === "production") attributes.push("Secure");
-  res.append("Set-Cookie", attributes.join("; "));
+export function setSessionCookie(res, token) {
+  res.append(
+    "Set-Cookie",
+    [
+      `${SESSION_COOKIE}=${token}`,
+      ...sessionCookieAttributes(),
+      `Max-Age=${Math.floor(env.sessionDurationMs / 1000)}`,
+    ].join("; "),
+  );
 }
 
 export function clearSessionCookie(res) {
-  const attributes = [
-    `${SESSION_COOKIE}=`,
-    "Path=/api",
-    "HttpOnly",
-    "SameSite=Lax",
-    "Max-Age=0",
-  ];
-
-  if (env.nodeEnv === "production") attributes.push("Secure");
-  res.append("Set-Cookie", attributes.join("; "));
+  // The attributes must match the ones the cookie was set with, or the
+  // browser keeps the original cookie.
+  res.append(
+    "Set-Cookie",
+    [`${SESSION_COOKIE}=`, ...sessionCookieAttributes(), "Max-Age=0"].join("; "),
+  );
 }
 
 export async function requireAuth(req, res, next) {
