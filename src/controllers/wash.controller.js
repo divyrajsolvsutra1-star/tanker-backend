@@ -59,6 +59,25 @@ async function nextEntryNumber() {
   return nextSequentialCode(WashEntry, "entryNumber", `TW-${datePrefix}`, 5);
 }
 
+export function estimateWashQueueEtas(entries, now = Date.now()) {
+  const pending = entries
+    .filter((entry) => entry.status === "booked" || entry.status === "washing")
+    .sort((a, b) => new Date(a.entryDate).getTime() - new Date(b.entryDate).getTime());
+  const estimates = {};
+  let clock = now;
+
+  for (const entry of pending) {
+    const duration = Number(entry.washTypeId?.durationMinutes);
+    const durationMinutes = Number.isFinite(duration) && duration > 0 ? duration : 30;
+    const start = clock;
+    const ready = start + durationMinutes * 60_000;
+    estimates[String(entry._id)] = { start, ready };
+    clock = ready;
+  }
+
+  return estimates;
+}
+
 export async function listWashEntries(req, res, next) {
   try {
     const page = Math.max(1, Number(req.query.page) || 1);
@@ -79,12 +98,44 @@ export async function listWashEntries(req, res, next) {
       if (req.query.from) filter.entryDate.$gte = new Date(`${req.query.from}T00:00:00.000Z`);
       if (req.query.to) filter.entryDate.$lte = new Date(`${req.query.to}T23:59:59.999Z`);
     }
-    if (req.query.employeeId) filter.employeeIds = req.query.employeeId;
+    if (req.auth?.employeeId) {
+      filter.employeeIds = req.auth.employeeId;
+    } else if (req.query.employeeId) {
+      filter.employeeIds = req.query.employeeId;
+    }
+
+    const washQuery = WashEntry.find(filter);
+    if (req.auth?.employeeId) {
+      washQuery
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .populate("customerId", "name")
+        .populate("vehicleId", "vehicleNumber driverName")
+        .populate("washTypeId", "name durationMinutes")
+        .populate("employeeIds", "name");
+    } else {
+      washQuery.populate("customerId vehicleId washTypeId employeeIds");
+    }
+
     const [items,total] = await Promise.all([
-      WashEntry.find(filter).populate("customerId vehicleId washTypeId employeeIds").sort({ entryDate:-1 }).skip((page-1)*limit).limit(limit).lean(),
+      washQuery.sort({ entryDate:-1 }).skip((page-1)*limit).limit(limit).lean(),
       WashEntry.countDocuments(filter)
     ]);
-    res.json({ items, pagination:{page,limit,total,pages:Math.ceil(total/limit)} });
+    let responseItems = items;
+    if (req.auth?.employeeId) {
+      const queueEntries = await WashEntry.find({
+        status: { $in: ["booked", "washing"] },
+      })
+        .select("_id washTypeId status entryDate")
+        .populate("washTypeId", "durationMinutes")
+        .sort({ entryDate: 1 })
+        .lean();
+      const queueEtas = estimateWashQueueEtas(queueEntries);
+      responseItems = items.map((item) => ({
+        ...item,
+        queueEta: queueEtas[String(item._id)] ?? null,
+      }));
+    }
+    res.json({ items: responseItems, pagination:{page,limit,total,pages:Math.ceil(total/limit)} });
   } catch (error) { next(error); }
 }
 
@@ -103,9 +154,21 @@ export async function createWashEntry(req, res, next) {
     if (!washType || !washType.active) throw httpError(404, "Active wash type not found.");
     if (String(vehicle.customerId) !== String(customer._id)) throw httpError(400, "Vehicle does not belong to this customer.");
 
-    if (Array.isArray(body.employeeIds) && body.employeeIds.length) {
-      const employeeCount = await Employee.countDocuments({ _id: { $in: body.employeeIds }, status: "active" });
-      if (employeeCount !== new Set(body.employeeIds.map(String)).size) {
+    const employeeIds = req.auth?.employeeId
+      ? [String(req.auth.employeeId)]
+      : Array.isArray(body.employeeIds)
+        ? body.employeeIds
+        : [];
+    if (
+      req.auth?.employeeId &&
+      Array.isArray(body.employeeIds) &&
+      body.employeeIds.some((id) => String(id) !== String(req.auth.employeeId))
+    ) {
+      throw httpError(403, "Employee accounts can only assign washes to themselves.");
+    }
+    if (employeeIds.length) {
+      const employeeCount = await Employee.countDocuments({ _id: { $in: employeeIds }, status: "active" });
+      if (employeeCount !== new Set(employeeIds.map(String)).size) {
         throw httpError(400, "One or more assigned employees are invalid or inactive.");
       }
     }
@@ -132,10 +195,18 @@ export async function createWashEntry(req, res, next) {
 
     const paymentType = body.paymentType || "credit";
     let creditApprovalStatus = "not_required";
+    let creditSnapshot;
     if (paymentType === "credit") {
-      const outstanding = await getCustomerOutstanding(customer._id, customer.openingBalance);
+      const outstandingBefore = await getCustomerOutstanding(customer._id, customer.openingBalance);
       const hasLimit = Number(customer.creditLimit) > 0;
-      if (hasLimit && outstanding + savedRate > customer.creditLimit) creditApprovalStatus = "pending";
+      if (hasLimit && outstandingBefore + savedRate > customer.creditLimit) creditApprovalStatus = "pending";
+      // Record the credit position this wash leaves the customer in.
+      const outstandingAfter = outstandingBefore + savedRate;
+      creditSnapshot = {
+        limit: Number(customer.creditLimit) || 0,
+        outstandingAfter,
+        remainingAfter: hasLimit ? Number(customer.creditLimit) - outstandingAfter : null,
+      };
     }
     if (paymentType === "credit" && creditApprovalStatus === "pending") {
       if (body.creditApproved !== true) {
@@ -157,7 +228,7 @@ export async function createWashEntry(req, res, next) {
       customerId: customer._id,
       vehicleId: vehicle._id,
       washTypeId: washType._id,
-      employeeIds: body.employeeIds || [],
+      employeeIds,
       driverName: body.driverName ?? vehicle.driverName,
       driverMobileNumber: body.driverMobileNumber ?? vehicle.driverMobileNumber,
       savedRate,
@@ -169,6 +240,7 @@ export async function createWashEntry(req, res, next) {
       dueDate: paymentType === "credit" ? resolveDueDate(entryDate, customer) : null,
       creditApprovalStatus,
       creditApprovedBy: body.creditApproved ? req.auth?._id : undefined,
+      creditSnapshot,
       status: "booked",
       statusHistory: [{ status:"booked", changedBy:req.auth?._id, changedAt:new Date(), note:"Entry created" }],
       entryDate,
@@ -231,7 +303,10 @@ export async function createWashEntry(req, res, next) {
 export async function updateWashEntry(req, res, next) {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) throw httpError(400, "Wash entry ID is invalid.");
-    const item = await WashEntry.findById(req.params.id);
+    const item = await WashEntry.findOne({
+      _id: req.params.id,
+      ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+    });
     if (!item) throw httpError(404, "Wash entry not found.");
     if (item.status === "cancelled") throw httpError(409, "Cancelled wash entries cannot be edited.");
 
@@ -260,6 +335,12 @@ export async function updateWashEntry(req, res, next) {
 
     if (Array.isArray(body.employeeIds)) {
       const unique = [...new Set(body.employeeIds.map(String))];
+      if (
+        req.auth?.employeeId &&
+        unique.some((employeeId) => employeeId !== String(req.auth.employeeId))
+      ) {
+        throw httpError(403, "Employee accounts can only assign washes to themselves.");
+      }
       if (unique.length) {
         const employeeCount = await Employee.countDocuments({ _id: { $in: unique }, status: "active" });
         if (employeeCount !== unique.length) {
@@ -282,9 +363,18 @@ export async function updateWashEntry(req, res, next) {
       ipAddress: req.ip,
     });
 
-    const populated = await WashEntry.findById(item._id)
-      .populate("customerId vehicleId washTypeId employeeIds")
-      .lean();
+    const populatedQuery = WashEntry.findById(item._id);
+    if (req.auth?.employeeId) {
+      populatedQuery
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .populate("customerId", "name")
+        .populate("vehicleId", "vehicleNumber driverName")
+        .populate("washTypeId", "name durationMinutes")
+        .populate("employeeIds", "name");
+    } else {
+      populatedQuery.populate("customerId vehicleId washTypeId employeeIds");
+    }
+    const populated = await populatedQuery.lean();
     res.json({ item: populated });
   } catch (error) { next(error); }
 }
@@ -294,8 +384,20 @@ export async function updateWashStatus(req, res, next) {
     const allowed = ["booked","washing","completed","delivered","cancelled"];
     const status = req.body?.status;
     if (!allowed.includes(status)) throw httpError(400, "Invalid wash status.");
-    const item = await WashEntry.findById(req.params.id);
+    const item = await WashEntry.findOne({
+      _id: req.params.id,
+      ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+    });
     if (!item) throw httpError(404, "Wash entry not found.");
+    if (
+      req.auth?.employeeId &&
+      !(
+        (item.status === "booked" && status === "washing") ||
+        (item.status === "washing" && status === "completed")
+      )
+    ) {
+      throw httpError(403, "Washer accounts may only start or complete assigned washes.");
+    }
     if (item.status === "cancelled") {
       throw httpError(409, "Cancelled wash entries cannot be updated.");
     }
@@ -347,6 +449,16 @@ export async function updateWashStatus(req, res, next) {
     item.statusHistory.push({ status, changedBy:req.auth?._id, changedAt:new Date(), note:req.body?.note });
     await item.save();
     await AuditLog.create({ userId:req.auth?._id, action:"status_update", entityType:"WashEntry", entityId:item._id, changes:{status,note:req.body?.note}, ipAddress:req.ip });
+    if (req.auth?.employeeId) {
+      const operationalItem = await WashEntry.findById(item._id)
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .populate("customerId", "name")
+        .populate("vehicleId", "vehicleNumber driverName")
+        .populate("washTypeId", "name durationMinutes")
+        .populate("employeeIds", "name")
+        .lean();
+      return res.json({ item: operationalItem });
+    }
     res.json({ item });
   } catch (error) { next(error); }
 }
@@ -357,7 +469,10 @@ export async function deleteWashEntry(req, res, next) {
       throw httpError(400, "Wash entry ID is invalid.");
     }
 
-    const item = await WashEntry.findById(req.params.id);
+    const item = await WashEntry.findOne({
+      _id: req.params.id,
+      ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+    });
     if (!item) throw httpError(404, "Wash entry not found.");
 
     const linkedPayments = await LedgerPayment.find({

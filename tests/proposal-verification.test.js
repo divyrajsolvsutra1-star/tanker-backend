@@ -585,15 +585,57 @@ test("Tanker Wash Management System - Full Proposal Verification", async (t) => 
   });
 
   await t.test("4.12 Dashboard & Business Overview", async () => {
+    const yesterday = new Date();
+    yesterday.setDate(yesterday.getDate() - 1);
+    const yesterdayExpense = await api("/expenses", {
+      method: "POST",
+      cookie: adminCookie,
+      body: {
+        expenseDate: yesterday,
+        category: "Previous Day Test",
+        description: "Dashboard rolling range coverage",
+        amount: 1000,
+        paymentMode: "cash",
+      },
+    });
+    assert.equal(yesterdayExpense.status, 201);
+
     const resDash = await api("/dashboard", { cookie: adminCookie });
     assert.equal(resDash.status, 200);
     const d = resDash.data;
+    assert.equal(d.period, "today");
     assert.ok(d.todayWashEntries >= 2);
     assert.ok(d.todayVehicles >= 2);
     assert.ok(d.statuses.delivered >= 1 || d.statuses.booked >= 1);
     assert.ok(typeof d.todayCollections === "number");
     assert.ok(typeof d.totalCustomerOutstanding === "number");
+    assert.ok(typeof d.periodExpenses === "number");
+    assert.ok(Array.isArray(d.trend));
     assert.ok(Array.isArray(d.bankBalances));
+
+    const monthDash = await api("/dashboard?period=month", { cookie: adminCookie });
+    assert.equal(monthDash.status, 200);
+    assert.equal(monthDash.data.period, "month");
+    assert.ok(monthDash.data.trend.length > 0);
+
+    const last30Dash = await api("/dashboard?period=last30", { cookie: adminCookie });
+    assert.equal(last30Dash.status, 200);
+    assert.equal(last30Dash.data.period, "last30");
+    assert.equal(last30Dash.data.trend.length, 30);
+    assert.ok(last30Dash.data.periodExpenses >= 1000);
+
+    const yearDash = await api("/dashboard?period=year", { cookie: adminCookie });
+    assert.equal(yearDash.status, 200);
+    assert.equal(yearDash.data.period, "year");
+    assert.ok(yearDash.data.trend.length > 0);
+
+    const allTimeDash = await api("/dashboard?period=all", { cookie: adminCookie });
+    assert.equal(allTimeDash.status, 200);
+    assert.equal(allTimeDash.data.period, "all");
+    assert.equal(allTimeDash.data.trend.length, 12);
+
+    const invalidPeriod = await api("/dashboard?period=invalid", { cookie: adminCookie });
+    assert.equal(invalidPeriod.status, 400);
   });
 
   await t.test("4.13 Reports & Multi-format Export", async () => {

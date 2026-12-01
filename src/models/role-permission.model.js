@@ -37,6 +37,11 @@ export const PERMISSION_ACTIONS = [
   "export",
 ];
 
+export const DEFAULT_WORKER_PERMISSIONS = Object.freeze({
+  washEntries: Object.freeze(["view_own"]),
+  washStatuses: Object.freeze(["update"]),
+});
+
 const rolePermissionSchema = new mongoose.Schema(
   {
     role: {

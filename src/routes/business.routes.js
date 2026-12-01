@@ -5,6 +5,7 @@ import { createCrudController } from "../controllers/crud.controller.js";
 import { Customer } from "../models/customer.model.js";
 import { Vehicle } from "../models/vehicle.model.js";
 import { createVehicle, updateVehicle } from "../controllers/vehicle.controller.js";
+import { createCustomer, updateCustomer, removeCustomer } from "../controllers/customer.controller.js";
 import { WashType } from "../models/wash-type.model.js";
 import { Employee } from "../models/employee.model.js";
 import { Expense } from "../models/expense.model.js";
@@ -12,6 +13,7 @@ import { ExpenseCategory } from "../models/expense-category.model.js";
 import { BankAccount } from "../models/bank-account.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { SalaryTransaction } from "../models/salary.model.js";
+import { User } from "../models/user.model.js";
 import { Settings } from "../models/settings.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import {
@@ -26,6 +28,7 @@ import {
   createCustomerPayment,
   listCustomerPayments,
   getCustomerLedger,
+  getCustomerCreditStatus,
   getSalaryRegister,
   createSalaryTransaction,
   listAccounting,
@@ -89,7 +92,12 @@ router.use(requireDatabase, requireAuth);
   }
 
   // Dashboard is a read-only summary available to every signed-in user.
-  router.get("/dashboard", getDashboard);
+  router.get("/dashboard", (req, res, next) => {
+    if (req.auth?.employeeId) {
+      return res.status(403).json({ error: "Dashboard is not available for employee accounts." });
+    }
+    return getDashboard(req, res, next);
+  });
   addCrud(
     "/customers",
     Customer,
@@ -101,6 +109,9 @@ router.use(requireDatabase, requireAuth);
       { model: WashEntry, field: "customerId", label: "wash entries" },
       { model: LedgerPayment, field: "customerId", label: "ledger payments" },
     ],
+    // Custom handlers post an opening-balance journal so the books reflect
+    // pre-system customer dues.
+    { create: createCustomer, update: updateCustomer, remove: removeCustomer },
   );
   addCrud(
     "/vehicles",
@@ -125,6 +136,7 @@ router.use(requireDatabase, requireAuth);
     [
       { model: WashEntry, field: "employeeIds", label: "wash entries" },
       { model: SalaryTransaction, field: "employeeId", label: "salary transactions" },
+      { model: User, field: "employeeId", label: "login accounts" },
     ],
   );
   router.get("/expenses", requirePermission("expenses", "read"), listExpenses);
@@ -174,7 +186,23 @@ router.use(requireDatabase, requireAuth);
   router.post("/wash-entries", requirePermission("washEntries", "create"), createWashEntry);
   router.get("/wash-entries/:id", requirePermission("receipts", "read"), async (req, res, next) => {
     try {
-      const item = await (await import("../models/wash-entry.model.js")).WashEntry.findById(req.params.id).populate("customerId vehicleId washTypeId employeeIds").lean();
+      const { WashEntry } = await import("../models/wash-entry.model.js");
+      const filter = {
+        _id: req.params.id,
+        ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+      };
+      const query = WashEntry.findOne(filter);
+      if (req.auth?.employeeId) {
+        query
+          .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+          .populate("customerId", "name")
+          .populate("vehicleId", "vehicleNumber driverName")
+          .populate("washTypeId", "name durationMinutes")
+          .populate("employeeIds", "name");
+      } else {
+        query.populate("customerId vehicleId washTypeId employeeIds");
+      }
+      const item = await query.lean();
       if (!item) throw Object.assign(new Error("Wash entry not found."), { status: 404 });
       res.json({ item });
     } catch (error) { next(error); }
@@ -185,6 +213,7 @@ router.use(requireDatabase, requireAuth);
 
   router.get("/ledger/payments", requirePermission("customerLedger", "read"), listCustomerPayments);
   router.post("/ledger/payments", requirePermission("customerLedger", "create"), createCustomerPayment);
+  router.get("/customers/:customerId/credit-status", requirePermission("customerLedger", "read"), getCustomerCreditStatus);
   router.get("/ledger/:customerId", requirePermission("customerLedger", "read"), getCustomerLedger);
 
   router.get("/salary/register", requirePermission("salary", "read"), getSalaryRegister);

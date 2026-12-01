@@ -1,9 +1,13 @@
 import { env } from "../config/env.js";
 import { AuthSession } from "../models/auth-session.model.js";
-import { RolePermission } from "../models/role-permission.model.js";
+import {
+  DEFAULT_WORKER_PERMISSIONS,
+  RolePermission,
+} from "../models/role-permission.model.js";
 import { hashToken } from "../utils/security.js";
 
 const SESSION_COOKIE = "tanker_session";
+const WORKER_ROLES = new Set(["washer", "washer_employee"]);
 
 function readSessionToken(req) {
   const cookies = req.headers.cookie?.split(";") ?? [];
@@ -60,14 +64,30 @@ export async function requireAuth(req, res, next) {
     const session = await AuthSession.findOne({
       tokenHash: hashToken(token),
       expiresAt: { $gt: new Date() },
-    }).populate("userId", "displayName email role status mustChangePassword");
+    }).populate({
+      path: "userId",
+      select: "displayName email role status mustChangePassword employeeId",
+      populate: { path: "employeeId", select: "status" },
+    });
 
     if (!session || !session.userId || session.userId.status !== "active") {
       clearSessionCookie(res);
       return res.status(401).json({ error: "Authentication required." });
     }
 
-    req.auth = session.userId;
+    const linkedEmployee = session.userId.employeeId;
+    if (WORKER_ROLES.has(session.userId.role) && !linkedEmployee) {
+      clearSessionCookie(res);
+      return res.status(403).json({
+        error: "Ask an administrator to link this washer account to an active employee record.",
+      });
+    }
+    if (linkedEmployee && linkedEmployee.status !== "active") {
+      clearSessionCookie(res);
+      return res.status(401).json({ error: "Authentication required." });
+    }
+
+    req.auth = session.userId.toObject({ depopulate: true });
     req.authSessionId = session._id;
     if (
       req.auth.mustChangePassword &&
@@ -89,7 +109,10 @@ export async function requireAuth(req, res, next) {
 }
 
 export function requireOwnerAdmin(req, res, next) {
-  if (req.auth?.role !== "owner_admin" && req.auth?.role !== "admin") {
+  if (
+    req.auth?.employeeId ||
+    (req.auth?.role !== "owner_admin" && req.auth?.role !== "admin")
+  ) {
     return res.status(403).json({ error: "Owner/Admin permission required." });
   }
 
@@ -99,12 +122,21 @@ export function requireOwnerAdmin(req, res, next) {
 async function moduleActions(auth, moduleName) {
   const policy = await RolePermission.findOne({ role: auth?.role }).lean();
   const permissions = policy?.permissions;
-  return permissions instanceof Map
+  const actions = permissions instanceof Map
     ? permissions.get(moduleName) ?? []
     : permissions?.[moduleName] ?? [];
+  if (
+    auth?.employeeId &&
+    WORKER_ROLES.has(auth.role) &&
+    Object.keys(permissions instanceof Map ? Object.fromEntries(permissions) : permissions ?? {}).length === 0
+  ) {
+    return DEFAULT_WORKER_PERMISSIONS[moduleName] ?? [];
+  }
+  return actions;
 }
 
 export async function hasPermission(auth, moduleName, action) {
+  if (WORKER_ROLES.has(auth?.role) && !auth?.employeeId) return false;
   if (auth?.role === "owner_admin" || auth?.role === "admin") return true;
   const actions = await moduleActions(auth, moduleName);
   if (action === "read") {
@@ -118,8 +150,16 @@ export async function hasPermission(auth, moduleName, action) {
  * Returns "global" (all records), "own" (only records they created) or null.
  */
 export async function getViewScope(auth, moduleName) {
+  if (WORKER_ROLES.has(auth?.role) && !auth?.employeeId) return null;
   if (auth?.role === "owner_admin" || auth?.role === "admin") return "global";
   const actions = await moduleActions(auth, moduleName);
+  if (auth?.employeeId && moduleName === "washEntries") {
+    return actions.includes("view_global") ||
+      actions.includes("view_own") ||
+      actions.includes("read")
+      ? "assigned"
+      : null;
+  }
   if (actions.includes("view_global") || actions.includes("read")) return "global";
   if (actions.includes("view_own")) return "own";
   return null;

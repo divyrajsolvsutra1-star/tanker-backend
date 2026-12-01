@@ -1,6 +1,7 @@
 import { Router } from "express";
 import {
   activateUser,
+  createEmployeeAccount,
   deleteUser,
   inviteUser,
   listUsers,
@@ -18,6 +19,7 @@ const usersRouter = Router();
 
 usersRouter.use(requireDatabase, requireAuth, requireOwnerAdmin);
 usersRouter.get("/", listUsers);
+usersRouter.post("/employee-accounts", createEmployeeAccount);
 usersRouter.post("/invitations", inviteUser);
 usersRouter.put("/:id", updateUserDetails);
 usersRouter.put("/:id/role", updateUserRole);

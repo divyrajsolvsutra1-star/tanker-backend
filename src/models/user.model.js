@@ -23,6 +23,12 @@ const userSchema = new mongoose.Schema(
       required: true,
       trim: true,
     },
+    employeeId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Employee",
+      unique: true,
+      sparse: true,
+    },
     status: {
       type: String,
       enum: ["invited", "active", "disabled"],

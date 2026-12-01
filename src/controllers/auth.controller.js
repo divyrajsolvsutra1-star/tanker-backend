@@ -3,6 +3,7 @@ import { AuthSession } from "../models/auth-session.model.js";
 import { User } from "../models/user.model.js";
 import {
   RolePermission,
+  DEFAULT_WORKER_PERMISSIONS,
   PERMISSION_MODULES,
   PERMISSION_ACTIONS,
 } from "../models/role-permission.model.js";
@@ -29,6 +30,7 @@ function publicUser(user) {
     email: user.email,
     role: user.role,
     mustChangePassword: Boolean(user.mustChangePassword),
+    employeeId: user.employeeId ? String(user.employeeId._id ?? user.employeeId) : null,
   };
 }
 
@@ -44,9 +46,17 @@ async function effectivePermissions(user) {
     return Object.fromEntries(PERMISSION_MODULES.map((moduleName) => [moduleName, allActions]));
   }
   const policy = await RolePermission.findOne({ role: user.role }).lean();
-  const permissions = policy?.permissions;
-  if (!permissions) return {};
-  return permissions instanceof Map ? Object.fromEntries(permissions) : permissions;
+  const permissions = policy?.permissions instanceof Map
+    ? Object.fromEntries(policy.permissions)
+    : policy?.permissions ?? {};
+  if (
+    user.employeeId &&
+    ["washer", "washer_employee"].includes(user.role) &&
+    Object.keys(permissions).length === 0
+  ) {
+    return DEFAULT_WORKER_PERMISSIONS;
+  }
+  return permissions;
 }
 
 async function createSession(user, res) {
@@ -86,6 +96,17 @@ export async function login(req, res, next) {
       !(await verifyPassword(password, user.passwordHash))
     ) {
       throw httpError(401, "Email or password is incorrect.");
+    }
+    if (
+      (user.role === "washer" || user.role === "washer_employee") &&
+      !user.employeeId
+    ) {
+      throw httpError(403, "Ask an administrator to link this washer account to an active employee record.");
+    }
+
+    if (user.employeeId && user.mustChangePassword) {
+      user.mustChangePassword = false;
+      await user.save();
     }
 
     return res.json(await createSession(user, res));
@@ -138,10 +159,7 @@ export async function acceptInvitation(req, res, next) {
 export async function changeOwnPassword(req, res, next) {
   try {
     const { currentPassword, newPassword } = req.body ?? {};
-    if (
-      typeof currentPassword !== "string" ||
-      !validatePassword(newPassword)
-    ) {
+    if (typeof currentPassword !== "string" || !validatePassword(newPassword)) {
       throw httpError(400, "Current and valid new passwords are required.");
     }
 
@@ -172,6 +190,14 @@ export async function changeOwnPassword(req, res, next) {
 
 export async function getCurrentUser(req, res, next) {
   try {
+    if (req.auth.employeeId && req.auth.mustChangePassword) {
+      await User.updateOne(
+        { _id: req.auth._id },
+        { $set: { mustChangePassword: false } },
+      );
+      req.auth.mustChangePassword = false;
+    }
+
     return res.json({
       user: publicUser(req.auth),
       permissions: await effectivePermissions(req.auth),

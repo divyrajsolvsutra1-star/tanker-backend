@@ -32,6 +32,13 @@ const washEntrySchema = new mongoose.Schema({
   statusHistory: [statusHistorySchema],
   creditApprovalStatus: { type: String, enum: ["not_required","pending","approved","rejected"], default: "not_required" },
   creditApprovedBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" },
+  // Snapshot of the customer's credit position as of this entry, so a reprinted
+  // slip always shows the limit and remaining credit that applied at the time.
+  creditSnapshot: {
+    limit: { type: Number },
+    outstandingAfter: { type: Number },
+    remainingAfter: { type: Number },
+  },
   entryDate: { type: Date, default: Date.now },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });

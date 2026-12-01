@@ -67,8 +67,11 @@ const rolePermissions = {
     reports: ["view_global", "export"],
   },
   washer_employee: {
-    washEntries: ["view_own"],
-    washStatuses: ["view_own", "update"],
+    // Washers see the whole job queue (so they know what to wash next) and can
+    // move a wash through its stages, but have no access to money, so the UI
+    // hides every price from them.
+    washEntries: ["view_global"],
+    washStatuses: ["view_global", "update"],
   },
 };
 

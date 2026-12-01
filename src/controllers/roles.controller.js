@@ -1,4 +1,5 @@
 import {
+  DEFAULT_WORKER_PERMISSIONS,
   PERMISSION_ACTIONS,
   PERMISSION_MODULES,
   RolePermission,
@@ -12,6 +13,8 @@ const LEGACY_ROLES = [
   { role: "accountant", name: "Accountant" },
   { role: "washer", name: "Washer / Employee" },
 ];
+const WORKER_ROLES = new Set(["washer", "washer_employee"]);
+const LEGACY_ACTIONS = { read: "view_global" };
 
 /**
  * Owner / Admin is built in: it holds every permission implicitly and has no
@@ -28,38 +31,45 @@ function httpError(status, message) {
   return Object.assign(new Error(message), { status });
 }
 
-function normalizePermissions(input) {
+export function normalizePermissions(input) {
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw httpError(400, "Permissions must be an object.");
   }
 
   const normalized = {};
   for (const [moduleName, actions] of Object.entries(input)) {
+    const compatibleActions = Array.isArray(actions)
+      ? actions.map((action) => LEGACY_ACTIONS[action] ?? action)
+      : actions;
     if (
       !PERMISSION_MODULES.includes(moduleName) ||
-      !Array.isArray(actions) ||
-      actions.some((action) => !PERMISSION_ACTIONS.includes(action))
+      !Array.isArray(compatibleActions) ||
+      compatibleActions.some((action) => !PERMISSION_ACTIONS.includes(action))
     ) {
       throw httpError(400, "Permission module or action is invalid.");
     }
 
-    normalized[moduleName] = [...new Set(actions)];
+    normalized[moduleName] = [...new Set(compatibleActions)];
   }
 
   return normalized;
 }
 
 function plainPermissions(permissions) {
-  if (permissions instanceof Map) {
-    return Object.fromEntries(
-      [...permissions.entries()].map(([moduleName, actions]) => [
-        moduleName,
-        [...actions],
-      ]),
-    );
+  const entries = permissions instanceof Map
+    ? [...permissions.entries()]
+    : Object.entries(permissions ?? {});
+  const normalized = {};
+
+  for (const [moduleName, actions] of entries) {
+    if (!PERMISSION_MODULES.includes(moduleName) || !Array.isArray(actions)) continue;
+    const compatibleActions = actions
+      .map((action) => LEGACY_ACTIONS[action] ?? action)
+      .filter((action) => PERMISSION_ACTIONS.includes(action));
+    normalized[moduleName] = [...new Set(compatibleActions)];
   }
 
-  return permissions ?? {};
+  return normalized;
 }
 
 function displayRoleName(policy) {
@@ -141,12 +151,18 @@ export async function getRolePermissions(_req, res, next) {
       actions: PERMISSION_ACTIONS,
       // The built-in owner role, so clients can label it without hard-coding.
       ownerRole: OWNER_ROLE,
-      roles: policies.map((policy) => ({
-        role: policy.role,
-        name: displayRoleName(policy),
-        permissions: plainPermissions(policy.permissions),
-        system: false,
-      })),
+      roles: policies.map((policy) => {
+        const permissions = plainPermissions(policy.permissions);
+        return {
+          role: policy.role,
+          name: displayRoleName(policy),
+          permissions:
+            WORKER_ROLES.has(policy.role) && Object.keys(permissions).length === 0
+              ? DEFAULT_WORKER_PERMISSIONS
+              : permissions,
+          system: false,
+        };
+      }),
     });
   } catch (error) {
     return next(error);
@@ -247,8 +263,11 @@ export async function updateRolePermissions(req, res, next) {
     if (role === "owner_admin") {
       throw httpError(400, "The Owner/Admin role cannot be configured.");
     }
-
     const permissions = normalizePermissions(req.body?.permissions);
+    if (WORKER_ROLES.has(role) && Object.keys(permissions).length === 0) {
+      permissions.washEntries = [];
+      permissions.washStatuses = [];
+    }
     const policy = await RolePermission.findOne({ role });
     if (!policy) {
       throw httpError(404, "Role not found.");

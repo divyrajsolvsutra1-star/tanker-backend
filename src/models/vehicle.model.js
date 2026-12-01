@@ -10,6 +10,8 @@ const vehicleSchema = new mongoose.Schema({
   vehicleNumber: { type: String, required: true, trim: true, uppercase: true, maxlength: 30 },
   normalizedNumber: { type: String, trim: true, uppercase: true },
   customerId: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", required: true },
+  // Truck make/brand, e.g. "Tata", "Ashok Leyland" - stored once, shown on slips.
+  make: { type: String, trim: true, maxlength: 60 },
   driverName: { type: String, trim: true, maxlength: 200 },
   driverMobileNumber: {
     type: String,

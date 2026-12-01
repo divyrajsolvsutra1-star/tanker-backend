@@ -10,8 +10,21 @@ import { Employee } from "../models/employee.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
+import { getCustomerOutstanding } from "../utils/customer-outstanding.js";
+import { hasPermission } from "../middleware/auth.js";
 
 function httpError(status,message){ return Object.assign(new Error(message),{status}); }
+
+export function resolveSalaryEmployeeId(auth, requestedEmployeeId) {
+  if (!auth?.employeeId) {
+    return requestedEmployeeId ? String(requestedEmployeeId) : undefined;
+  }
+  const ownEmployeeId = String(auth.employeeId);
+  if (requestedEmployeeId && String(requestedEmployeeId) !== ownEmployeeId) {
+    throw httpError(403, "Employee accounts can access salary records only for themselves.");
+  }
+  return ownEmployeeId;
+}
 
 async function numberedVoucher(prefix, Model, field = "voucherNumber") {
   return nextSequentialCode(Model, field, `${prefix}-${new Date().getFullYear()}`, 6);
@@ -100,6 +113,27 @@ export async function listCustomerPayments(req,res,next) {
   } catch(error){next(error);}
 }
 
+/** Lightweight credit position for a customer, used live in the wash form. */
+export async function getCustomerCreditStatus(req,res,next) {
+  try {
+    if (req.auth?.employeeId) {
+      throw httpError(403, "Employee accounts cannot access customer credit details.");
+    }
+    const customer = await Customer.findById(req.params.customerId).lean();
+    if (!customer) throw httpError(404, "Customer not found.");
+    const outstanding = await getCustomerOutstanding(customer._id, customer.openingBalance);
+    const limit = Number(customer.creditLimit) || 0;
+    res.json({
+      customerId: customer._id,
+      creditLimit: limit,
+      creditPeriod: customer.creditPeriod || 0,
+      paymentTerms: customer.paymentTerms,
+      outstanding,
+      remaining: limit > 0 ? limit - outstanding : null,
+    });
+  } catch (error) { next(error); }
+}
+
 export async function getCustomerLedger(req,res,next) {
   try {
     const customer=await Customer.findById(req.params.customerId).lean();
@@ -148,7 +182,10 @@ export async function getCustomerLedger(req,res,next) {
 export async function getSalaryRegister(req,res,next){
   try{
     const month=req.query.month||new Date().toISOString().slice(0,7);
-    const [employees,transactions]=await Promise.all([Employee.find({status:"active"}).lean(),SalaryTransaction.find({month}).lean()]);
+    const employeeId = resolveSalaryEmployeeId(req.auth);
+    const employeeFilter = { status: "active", ...(employeeId ? { _id: employeeId } : {}) };
+    const transactionFilter = { month, ...(employeeId ? { employeeId } : {}) };
+    const [employees,transactions]=await Promise.all([Employee.find(employeeFilter).lean(),SalaryTransaction.find(transactionFilter).lean()]);
     const rows=employees.map((employee)=>{
       const tx=transactions.filter((t)=>String(t.employeeId)===String(employee._id));
       const advances=tx.filter((t)=>t.type==="advance").reduce((sum,t)=>sum+t.amount,0);
@@ -162,7 +199,8 @@ export async function getSalaryRegister(req,res,next){
 export async function listSalaryTransactions(req,res,next){
   try{
     const filter={};
-    if(req.query.employeeId) filter.employeeId=req.query.employeeId;
+    const employeeId = resolveSalaryEmployeeId(req.auth, req.query.employeeId);
+    if(employeeId) filter.employeeId=employeeId;
     if(req.query.month) filter.month=req.query.month;
     if(req.query.type) filter.type=req.query.type;
     if(req.query.paymentMethod) filter.paymentMethod=req.query.paymentMethod;
@@ -187,7 +225,8 @@ export async function listSalaryTransactions(req,res,next){
 
 export async function getEmployeeSalaryLedger(req,res,next){
   try{
-    const employee=await Employee.findById(req.params.employeeId).lean();
+    const employeeId = resolveSalaryEmployeeId(req.auth, req.params.employeeId);
+    const employee=await Employee.findById(employeeId).lean();
     if(!employee)throw httpError(404,"Employee not found.");
     const filter={employeeId:employee._id};
     if(req.query.month) filter.month=req.query.month;
@@ -226,7 +265,9 @@ export async function createSalaryTransaction(req,res,next){
     const body=req.body||{};
     if(!body.employeeId||!body.month||!Number(body.amount)||!["advance","salary"].includes(body.type)||!["cash","bank"].includes(body.paymentMethod))throw httpError(400,"Valid employee, month, type, amount and payment method are required.");
     if(body.paymentMethod==="bank"&&!body.bankAccountId) throw httpError(400,"Bank account is required.");
-    const employee=await Employee.findById(body.employeeId);
+    if(body.paymentMethod==="bank"&&!(await hasPermission(req.auth,"cashBank","create"))) throw httpError(403,"Cash & Bank create permission is required for bank salary payments.");
+    const employeeId = resolveSalaryEmployeeId(req.auth, body.employeeId);
+    const employee=await Employee.findById(employeeId);
     if(!employee)throw httpError(404,"Employee not found.");
     if(body.type==="salary"){
       const allTx=await SalaryTransaction.find({employeeId:employee._id,month:body.month}).lean();
@@ -235,7 +276,7 @@ export async function createSalaryTransaction(req,res,next){
       const remaining=Math.max(0,employee.monthlySalary-advances-paid);
       if(Number(body.amount)>remaining) throw httpError(400,`Salary payment exceeds remaining balance (₹${remaining}) after advances.`);
     }
-    const item=await SalaryTransaction.create({...body,createdBy:req.auth?._id});
+    const item=await SalaryTransaction.create({...body,employeeId:employee._id,createdBy:req.auth?._id});
     await postJournal({req,voucherType:"payment",lines:[
       {accountCode:body.type==="advance"?"6101":"5101",debit:Number(body.amount)},
       {accountCode:body.paymentMethod==="cash"?"1001":"1201",credit:Number(body.amount)}
