@@ -182,25 +182,23 @@ export async function getDashboard(req, res, next) {
     ]);
     const statuses = Object.fromEntries(statusCounts.map((row) => [row._id,row.count]));
     const openingOutstanding = customers.reduce((sum,c) => sum + Number(c.openingBalance || 0), 0);
-    const [washAmount, allocatedAmount, paymentAdvances] = await Promise.all([
+    const [washAmount, customerPayments] = await Promise.all([
       WashEntry.aggregate([
-        { $match:{ customerId:{ $in:customers.map((customer)=>customer._id) }, paymentType:"credit" } },
+        { $match:{
+          customerId:{ $in:customers.map((customer)=>customer._id) },
+          paymentType:"credit",
+          status:{ $ne:"cancelled" },
+        } },
         { $group:{ _id:null,total:{ $sum:"$savedRate" } } }
       ]),
       LedgerPayment.aggregate([
         { $match:{ customerId:{ $in:customers.map((customer)=>customer._id) } } },
-        { $unwind:{path:"$allocations",preserveNullAndEmptyArrays:true} },
-        { $group:{ _id:null,total:{ $sum:{ $ifNull:["$allocations.amount",0] } } } }
-      ]),
-      LedgerPayment.aggregate([
-        { $match:{ customerId:{ $in:customers.map((customer)=>customer._id) } } },
-        { $group:{ _id:null,total:{ $sum:"$unallocatedAmount" } } }
+        { $group:{ _id:null,total:{ $sum:"$amount" } } }
       ])
     ]);
     const totalCustomerOutstanding = openingOutstanding
       + (washAmount[0]?.total || 0)
-      - (allocatedAmount[0]?.total || 0)
-      - (paymentAdvances[0]?.total || 0);
+      - (customerPayments[0]?.total || 0);
     const todayCollections = [...payments, ...immediatePayments].reduce((sum,row) => sum + row.total,0);
     const collectionByMethod = {};
     for (const row of [...payments, ...immediatePayments]) {
