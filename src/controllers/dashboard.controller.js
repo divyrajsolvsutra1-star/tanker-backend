@@ -108,6 +108,14 @@ function moneyTrendPipeline(field, dateFilter, format, timezone, extraMatch = {}
   ];
 }
 
+export function countCurrentWashStatuses(entries) {
+  const counts = {};
+  for (const entry of entries) {
+    if (entry.status) counts[entry.status] = (counts[entry.status] || 0) + 1;
+  }
+  return counts;
+}
+
 export async function getDashboard(req, res, next) {
   try {
     const period = typeof req.query.period === "string" ? req.query.period : "today";
@@ -142,16 +150,20 @@ export async function getDashboard(req, res, next) {
         : "%Y-%m-%d";
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
     const [
-      todayEntries, todayVehicles, statusCounts, customers, expenses, periodExpenses, payments, immediatePayments,
+      todayEntries, todayVehicles, customers, expenses, periodExpenses, expenseByCategory, payments, immediatePayments,
       bankAccounts, washTypes, washEntries, collectionTrend, immediateCollectionTrend,
-      expenseTrend, monthCollections, monthImmediateCollections
+      expenseTrend, monthCollections, monthImmediateCollections, topWasherRows, unassignedWashes
     ] = await Promise.all([
       WashEntry.countDocuments({ entryDate: periodDateFilter }),
       WashEntry.distinct("vehicleId", { entryDate: periodDateFilter }),
-      WashEntry.aggregate([{ $match: { entryDate: periodDateFilter } }, { $group: { _id: "$status", count: { $sum: 1 } } }]),
       Customer.find({ status:"active" }).lean(),
       Expense.aggregate([{ $match: { status: "active", expenseDate: { $gte: monthStart, $lte: now } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Expense.aggregate([{ $match: { status: "active", expenseDate: periodDateFilter } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
+      Expense.aggregate([
+        { $match: { status: "active", expenseDate: periodDateFilter } },
+        { $group: { _id: "$category", total: { $sum: "$amount" } } },
+        { $sort: { total: -1 } },
+      ]),
       LedgerPayment.aggregate([{ $match: { paymentDate: periodDateFilter } }, { $group: { _id: "$paymentMethod", total: { $sum: "$amount" } } }]),
       WashEntry.aggregate([
         { $match: { entryDate: periodDateFilter, paymentType: "immediate", status: { $ne: "cancelled" } } },
@@ -179,8 +191,35 @@ export async function getDashboard(req, res, next) {
         },
         { $group: { _id: null, total: { $sum: "$savedRate" } } },
       ]),
+      // Washer leaderboard. A wash can be handled by a team, so every assigned
+      // employee is credited with the full wash; counts can exceed the entry
+      // total when crews work together.
+      WashEntry.aggregate([
+        { $match: { entryDate: periodDateFilter, status: { $ne: "cancelled" }, employeeIds: { $ne: [] } } },
+        { $unwind: "$employeeIds" },
+        { $group: { _id: "$employeeIds", washes: { $sum: 1 }, revenue: { $sum: "$savedRate" } } },
+        { $sort: { washes: -1, revenue: -1 } },
+        { $lookup: { from: "employees", localField: "_id", foreignField: "_id", as: "employee" } },
+        { $unwind: { path: "$employee", preserveNullAndEmptyArrays: true } },
+        {
+          $project: {
+            _id: 0,
+            employeeId: "$_id",
+            name: { $ifNull: ["$employee.name", "Removed employee"] },
+            // Flags a washer who still appears in history but is no longer on strength.
+            status: { $ifNull: ["$employee.status", "inactive"] },
+            washes: 1,
+            revenue: 1,
+          },
+        },
+      ]),
+      WashEntry.countDocuments({
+        entryDate: periodDateFilter,
+        status: { $ne: "cancelled" },
+        $or: [{ employeeIds: { $size: 0 } }, { employeeIds: { $exists: false } }],
+      }),
     ]);
-    const statuses = Object.fromEntries(statusCounts.map((row) => [row._id,row.count]));
+    const statuses = countCurrentWashStatuses(washEntries);
     const openingOutstanding = customers.reduce((sum,c) => sum + Number(c.openingBalance || 0), 0);
     const [washAmount, customerPayments] = await Promise.all([
       WashEntry.aggregate([
@@ -221,12 +260,32 @@ export async function getDashboard(req, res, next) {
     }));
     const cashTx = await CashBankTransaction.aggregate([
       { $match:{ transactionDate:{ $lte:now } } },
-      { $group:{ _id:null,in:{ $sum:{ $cond:[{ $in:["$type",["cash_in","bank_to_cash"]] },"$amount",0] } },out:{ $sum:{ $cond:[{ $in:["$type",["cash_out","cash_to_bank"]] },"$amount",0] } } } }
+      {
+        $group: {
+          _id: null,
+          receipts: { $sum: { $cond: [{ $eq: ["$type", "cash_in"] }, "$amount", 0] } },
+          bankToCash: { $sum: { $cond: [{ $eq: ["$type", "bank_to_cash"] }, "$amount", 0] } },
+          cashOutflows: { $sum: { $cond: [{ $eq: ["$type", "cash_out"] }, "$amount", 0] } },
+          cashToBank: { $sum: { $cond: [{ $eq: ["$type", "cash_to_bank"] }, "$amount", 0] } },
+        },
+      },
     ]);
     // Cash in hand includes the opening balance on the Cash ledger account
     // (1001), matching the Cash Book report.
     const cashAccount = await Account.findOne({ code: "1001" }).lean();
     const cashOpening = Number(cashAccount?.openingBalance || 0);
+    const cashBalanceBreakdown = {
+      openingBalance: cashOpening,
+      receipts: cashTx[0]?.receipts || 0,
+      bankToCash: cashTx[0]?.bankToCash || 0,
+      cashOutflows: cashTx[0]?.cashOutflows || 0,
+      cashToBank: cashTx[0]?.cashToBank || 0,
+    };
+    const cashBalance = cashBalanceBreakdown.openingBalance
+      + cashBalanceBreakdown.receipts
+      + cashBalanceBreakdown.bankToCash
+      - cashBalanceBreakdown.cashOutflows
+      - cashBalanceBreakdown.cashToBank;
     const collectionTrendByKey = {};
     for (const row of [...collectionTrend, ...immediateCollectionTrend]) {
       collectionTrendByKey[row._id] = (collectionTrendByKey[row._id] || 0) + row.total;
@@ -298,11 +357,21 @@ export async function getDashboard(req, res, next) {
       todayCollections,
       collectionByMethod,
       totalCustomerOutstanding,
-      cashBalance:cashOpening+(cashTx[0]?.in||0)-(cashTx[0]?.out||0),
+      cashBalance,
+      cashBalanceBreakdown,
       bankBalances,
       monthlyExpenses:expenses[0]?.total||0,
       monthlyCollections:(monthCollections[0]?.total||0) + (monthImmediateCollections[0]?.total||0),
       periodExpenses:periodExpenses[0]?.total||0,
+      expenseByCategory:expenseByCategory.map((row) => ({ category: row._id, total: row.total })),
+      topWashers: topWasherRows.map((row) => ({
+        employeeId: String(row.employeeId),
+        name: row.name,
+        status: row.status,
+        washes: row.washes,
+        revenue: row.revenue,
+      })),
+      unassignedWashes,
       trend,
       alerts
     });

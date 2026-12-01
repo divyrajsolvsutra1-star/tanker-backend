@@ -25,6 +25,11 @@ import {
 } from "../controllers/wash.controller.js";
 import { getDashboard } from "../controllers/dashboard.controller.js";
 import {
+  getMonthlyTarget,
+  saveMonthlyTarget,
+  deleteMonthlyTarget,
+} from "../controllers/target.controller.js";
+import {
   createCustomerPayment,
   listCustomerPayments,
   getCustomerLedger,
@@ -139,6 +144,11 @@ router.use(requireDatabase, requireAuth);
       { model: User, field: "employeeId", label: "login accounts" },
     ],
   );
+  // Monthly business targets with live achievement, shown on the dashboard.
+  router.get("/targets/monthly", requirePermission("reports", "read"), getMonthlyTarget);
+  router.post("/targets/monthly", requirePermission("reports", "create"), saveMonthlyTarget);
+  router.delete("/targets/monthly/:month", requirePermission("reports", "delete"), deleteMonthlyTarget);
+
   router.get("/expenses", requirePermission("expenses", "read"), listExpenses);
   router.get("/expenses/:id", requirePermission("expenses", "read"), getExpense);
   router.post("/expenses", requirePermission("expenses", "create"), createExpense);
