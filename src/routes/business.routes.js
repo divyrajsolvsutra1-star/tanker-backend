@@ -223,11 +223,21 @@ router.use(requireDatabase, requireAuth);
         query
           .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
           .populate("customerId", "name")
-          .populate("vehicleId", "vehicleNumber driverName")
+          .populate({
+            path: "vehicleId",
+            select: "vehicleNumber driverName driverMobileNumber make customerId",
+            populate: { path: "customerId", select: "name customerType" },
+          })
           .populate("washTypeId", "name durationMinutes")
           .populate("employeeIds", "name");
       } else {
-        query.populate("customerId vehicleId washTypeId employeeIds");
+        query
+          .populate("customerId")
+          .populate({
+            path: "vehicleId",
+            populate: { path: "customerId", select: "name customerType" },
+          })
+          .populate("washTypeId employeeIds");
       }
       const item = await query.lean();
       if (!item) throw Object.assign(new Error("Wash entry not found."), { status: 404 });

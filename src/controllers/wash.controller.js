@@ -200,12 +200,22 @@ export async function listWashEntries(req, res, next) {
       washQuery
         .select("_id entryNumber customerId vehicleId washTypeId washAreaId areaTokenNumber employeeIds driverName status entryDate")
         .populate("customerId", "name")
-        .populate("vehicleId", "vehicleNumber driverName")
+        .populate({
+          path: "vehicleId",
+          select: "vehicleNumber driverName driverMobileNumber make customerId",
+          populate: { path: "customerId", select: "name customerType" },
+        })
         .populate("washTypeId", "name durationMinutes")
         .populate("washAreaId", "name code")
         .populate("employeeIds", "name");
     } else {
-      washQuery.populate("customerId vehicleId washTypeId washAreaId employeeIds");
+      washQuery
+        .populate("customerId")
+        .populate({
+          path: "vehicleId",
+          populate: { path: "customerId", select: "name customerType" },
+        })
+        .populate("washTypeId washAreaId employeeIds");
     }
 
     const [items,total] = await Promise.all([
