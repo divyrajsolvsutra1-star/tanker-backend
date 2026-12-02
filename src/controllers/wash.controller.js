@@ -271,6 +271,9 @@ export async function createWashEntry(req, res, next) {
       : Array.isArray(body.employeeIds)
         ? body.employeeIds
         : [];
+    if (!employeeIds.length) {
+      throw httpError(400, "Assign at least one washer before registering this wash entry.");
+    }
     if (
       req.auth?.employeeId &&
       Array.isArray(body.employeeIds) &&
@@ -452,21 +455,27 @@ export async function updateWashEntry(req, res, next) {
       item.vehicleId = vehicle._id;
     }
 
+    const assignedEmployeeIds = Array.isArray(body.employeeIds)
+      ? [...new Set(body.employeeIds.map(String))]
+      : (item.employeeIds || []).map(String);
+    if (!assignedEmployeeIds.length) {
+      throw httpError(400, "Assign at least one washer before saving this wash entry.");
+    }
     if (Array.isArray(body.employeeIds)) {
-      const unique = [...new Set(body.employeeIds.map(String))];
       if (
         req.auth?.employeeId &&
-        unique.some((employeeId) => employeeId !== String(req.auth.employeeId))
+        assignedEmployeeIds.some((employeeId) => employeeId !== String(req.auth.employeeId))
       ) {
         throw httpError(403, "Employee accounts can only assign washes to themselves.");
       }
-      if (unique.length) {
-        const employeeCount = await Employee.countDocuments({ _id: { $in: unique }, status: "active" });
-        if (employeeCount !== unique.length) {
-          throw httpError(400, "One or more assigned employees are invalid or inactive.");
-        }
+      const employeeCount = await Employee.countDocuments({
+        _id: { $in: assignedEmployeeIds },
+        status: "active",
+      });
+      if (employeeCount !== assignedEmployeeIds.length) {
+        throw httpError(400, "One or more assigned employees are invalid or inactive.");
       }
-      item.employeeIds = unique;
+      item.employeeIds = assignedEmployeeIds;
     }
 
     if (body.driverName !== undefined) item.driverName = body.driverName;
@@ -508,6 +517,9 @@ export async function updateWashStatus(req, res, next) {
       ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
     });
     if (!item) throw httpError(404, "Wash entry not found.");
+    if (status === "washing" && (!item.employeeIds || item.employeeIds.length === 0)) {
+      throw httpError(409, "Assign at least one washer before starting this wash.");
+    }
     if (
       req.auth?.employeeId &&
       !(

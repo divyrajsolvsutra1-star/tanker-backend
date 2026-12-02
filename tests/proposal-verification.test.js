@@ -6,6 +6,7 @@ import app from "../src/app.js";
 import { env } from "../src/config/env.js";
 import { User } from "../src/models/user.model.js";
 import { RolePermission } from "../src/models/role-permission.model.js";
+import { WashEntry } from "../src/models/wash-entry.model.js";
 import { hashPassword } from "../src/utils/security.js";
 
 let server;
@@ -327,6 +328,21 @@ test("Tanker Wash Management System - Full Proposal Verification", async (t) => 
   });
 
   await t.test("4.4 & 4.5 Tanker Wash Entry (Immediate Payment) & Receipt Data", async () => {
+    const unassignedEntry = await api("/wash-entries", {
+      method: "POST",
+      cookie: operatorCookie,
+      body: {
+        customerId: companyCustomer._id,
+        vehicleId: tankerVehicle1._id,
+        washTypeId: washTypeNormal._id,
+        savedRate: 350,
+        paymentType: "immediate",
+        paymentMethod: "cash"
+      }
+    });
+    assert.equal(unassignedEntry.status, 400);
+    assert.match(unassignedEntry.raw, /Assign at least one washer/i);
+
     // Normal Wash with immediate Cash payment
     const resEntry = await api("/wash-entries", {
       method: "POST",
@@ -388,6 +404,25 @@ test("Tanker Wash Management System - Full Proposal Verification", async (t) => 
   });
 
   await t.test("4.6 Wash Status Lifecycle Management", async () => {
+    await WashEntry.updateOne(
+      { _id: washEntryImmediate._id },
+      { $set: { employeeIds: [] } },
+    );
+    try {
+      const unassignedStart = await api(`/wash-entries/${washEntryImmediate._id}/status`, {
+        method: "PATCH",
+        cookie: operatorCookie,
+        body: { status: "washing" }
+      });
+      assert.equal(unassignedStart.status, 409);
+      assert.match(unassignedStart.raw, /Assign at least one washer/i);
+    } finally {
+      await WashEntry.updateOne(
+        { _id: washEntryImmediate._id },
+        { $set: { employeeIds: [employeeWasher._id] } },
+      );
+    }
+
     // Status flow: booked -> washing -> completed -> delivered
     const steps = ["washing", "completed", "delivered"];
     for (const nextStatus of steps) {
