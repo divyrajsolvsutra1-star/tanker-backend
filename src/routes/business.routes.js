@@ -7,6 +7,13 @@ import { Vehicle } from "../models/vehicle.model.js";
 import { createVehicle, updateVehicle } from "../controllers/vehicle.controller.js";
 import { createCustomer, updateCustomer, removeCustomer } from "../controllers/customer.controller.js";
 import { WashType } from "../models/wash-type.model.js";
+import { WashArea } from "../models/wash-area.model.js";
+import {
+  listWashAreas,
+  getWashArea,
+  createWashArea,
+  updateWashArea,
+} from "../controllers/wash-area.controller.js";
 import { Employee } from "../models/employee.model.js";
 import { Expense } from "../models/expense.model.js";
 import { ExpenseCategory } from "../models/expense-category.model.js";
@@ -132,6 +139,16 @@ router.use(requireDatabase, requireAuth);
     "washTypesRates",
     ["name", "description"],
     [{ model: WashEntry, field: "washTypeId", label: "wash entries" }],
+  );
+  // Washing bays. Each area runs its own queue, so services handled in
+  // different areas never hold each other up.
+  addCrud(
+    "/wash-areas",
+    WashArea,
+    "washTypesRates",
+    ["name", "code", "description"],
+    [{ model: WashEntry, field: "washAreaId", label: "wash entries" }],
+    { list: listWashAreas, get: getWashArea, create: createWashArea, update: updateWashArea },
   );
   addCrud(
     "/employees",

@@ -13,6 +13,11 @@ const washEntrySchema = new mongoose.Schema({
   customerId: { type: mongoose.Schema.Types.ObjectId, ref: "Customer", required: true },
   vehicleId: { type: mongoose.Schema.Types.ObjectId, ref: "Vehicle", required: true },
   washTypeId: { type: mongoose.Schema.Types.ObjectId, ref: "WashType", required: true },
+  // The bay that runs this wash, copied from the wash type at booking time so
+  // the queue stays stable even if the area mapping is changed later.
+  washAreaId: { type: mongoose.Schema.Types.ObjectId, ref: "WashArea" },
+  // Token printed on the slip: the n-th tanker booked into that area today.
+  areaTokenNumber: { type: Number, min: 1 },
   employeeIds: [{ type: mongoose.Schema.Types.ObjectId, ref: "Employee" }],
   driverName: { type: String, trim: true, maxlength: 200 },
   driverMobileNumber: {
@@ -45,4 +50,5 @@ const washEntrySchema = new mongoose.Schema({
 washEntrySchema.index({ customerId: 1, entryDate: -1 });
 washEntrySchema.index({ vehicleId: 1, entryDate: -1 });
 washEntrySchema.index({ status: 1, entryDate: -1 });
+washEntrySchema.index({ washAreaId: 1, entryDate: -1 });
 export const WashEntry = mongoose.models.WashEntry ?? mongoose.model("WashEntry", washEntrySchema);

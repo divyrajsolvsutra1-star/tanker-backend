@@ -2,6 +2,7 @@ import mongoose from "mongoose";
 import { Customer } from "../models/customer.model.js";
 import { Vehicle } from "../models/vehicle.model.js";
 import { WashType } from "../models/wash-type.model.js";
+import { WashArea } from "../models/wash-area.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
@@ -53,26 +54,116 @@ export function planPaymentAdjustmentAfterWashEntryDelete(payment, washEntryId) 
   };
 }
 
+/**
+ * Minutes of work already queued in each bay, keyed by area id. Only booked
+ * and washing entries count - everything else has left the bay.
+ */
+export function washAreaLoadMinutes(pendingEntries) {
+  const load = new Map();
+  for (const entry of pendingEntries) {
+    const key = washAreaKey(entry);
+    const minutes = Number(entry.washTypeId?.durationMinutes);
+    const duration = Number.isFinite(minutes) && minutes > 0 ? minutes : 30;
+    load.set(key, (load.get(key) ?? 0) + duration);
+  }
+  return load;
+}
+
+/**
+ * Of the bays that run this service, the one that frees up soonest. Ties go
+ * to the first bay in the list, so the choice is stable.
+ */
+export function pickLeastBusyArea(areas, loadMinutes) {
+  if (areas.length === 0) return null;
+  return areas.reduce((best, area) => {
+    const areaLoad = loadMinutes.get(String(area._id)) ?? 0;
+    const bestLoad = loadMinutes.get(String(best._id)) ?? 0;
+    return areaLoad < bestLoad ? area : best;
+  }, areas[0]);
+}
+
+/**
+ * Decides which bay runs this booking and what token it gets there today.
+ * The operator's choice wins when they made one; otherwise the bay with the
+ * least work queued is picked. A service mapped to no bay keeps using the
+ * shared queue.
+ */
+async function resolveWashAreaAndToken(washTypeId, entryDate, requestedAreaId) {
+  const areas = await WashArea.find({ washTypeIds: washTypeId, status: "active" })
+    .select("_id name")
+    .lean();
+
+  let area = null;
+  if (requestedAreaId) {
+    area = areas.find((candidate) => String(candidate._id) === String(requestedAreaId)) ?? null;
+    if (!area) {
+      throw httpError(400, "The selected wash area does not run this wash service.");
+    }
+  } else if (areas.length === 1) {
+    area = areas[0];
+  } else if (areas.length > 1) {
+    const pending = await WashEntry.find({
+      status: { $in: ["booked", "washing"] },
+      washAreaId: { $in: areas.map((candidate) => candidate._id) },
+    })
+      .select("washAreaId washTypeId")
+      .populate("washTypeId", "durationMinutes")
+      .lean();
+    area = pickLeastBusyArea(areas, washAreaLoadMinutes(pending));
+  }
+
+  const dayStart = new Date(entryDate);
+  dayStart.setHours(0, 0, 0, 0);
+  const dayEnd = new Date(entryDate);
+  dayEnd.setHours(23, 59, 59, 999);
+
+  // `washAreaId: null` also matches entries saved before areas existed.
+  const bookedToday = await WashEntry.countDocuments({
+    washAreaId: area?._id ?? null,
+    entryDate: { $gte: dayStart, $lte: dayEnd },
+  });
+
+  return { washAreaId: area?._id ?? undefined, areaTokenNumber: bookedToday + 1 };
+}
+
 async function nextEntryNumber() {
   const date = new Date();
   const datePrefix = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
   return nextSequentialCode(WashEntry, "entryNumber", `TW-${datePrefix}`, 5);
 }
 
+/** Id of the wash area an entry belongs to, populated or not. Entries booked
+ *  before areas existed share one "unassigned" queue. */
+export function washAreaKey(entry) {
+  const area = entry?.washAreaId;
+  if (!area) return "unassigned";
+  return String(area._id ?? area);
+}
+
+/**
+ * Estimates when each waiting tanker starts and is ready. Every wash area runs
+ * its own bay, so a tanker queues only behind earlier tankers in the SAME
+ * area - a normal wash never waits for a urea wash in another bay.
+ */
 export function estimateWashQueueEtas(entries, now = Date.now()) {
   const pending = entries
     .filter((entry) => entry.status === "booked" || entry.status === "washing")
     .sort((a, b) => new Date(a.entryDate).getTime() - new Date(b.entryDate).getTime());
   const estimates = {};
-  let clock = now;
+  // Per area: when its bay frees up, and how many tankers are queued so far.
+  const bayFreeAt = new Map();
+  const queued = new Map();
 
   for (const entry of pending) {
+    const areaKey = washAreaKey(entry);
     const duration = Number(entry.washTypeId?.durationMinutes);
     const durationMinutes = Number.isFinite(duration) && duration > 0 ? duration : 30;
-    const start = clock;
+    const start = bayFreeAt.get(areaKey) ?? now;
     const ready = start + durationMinutes * 60_000;
-    estimates[String(entry._id)] = { start, ready };
-    clock = ready;
+    const position = (queued.get(areaKey) ?? 0) + 1;
+    estimates[String(entry._id)] = { start, ready, position, areaKey };
+    bayFreeAt.set(areaKey, ready);
+    queued.set(areaKey, position);
   }
 
   return estimates;
@@ -107,13 +198,14 @@ export async function listWashEntries(req, res, next) {
     const washQuery = WashEntry.find(filter);
     if (req.auth?.employeeId) {
       washQuery
-        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .select("_id entryNumber customerId vehicleId washTypeId washAreaId areaTokenNumber employeeIds driverName status entryDate")
         .populate("customerId", "name")
         .populate("vehicleId", "vehicleNumber driverName")
         .populate("washTypeId", "name durationMinutes")
+        .populate("washAreaId", "name code")
         .populate("employeeIds", "name");
     } else {
-      washQuery.populate("customerId vehicleId washTypeId employeeIds");
+      washQuery.populate("customerId vehicleId washTypeId washAreaId employeeIds");
     }
 
     const [items,total] = await Promise.all([
@@ -125,7 +217,7 @@ export async function listWashEntries(req, res, next) {
       const queueEntries = await WashEntry.find({
         status: { $in: ["booked", "washing"] },
       })
-        .select("_id washTypeId status entryDate")
+        .select("_id washTypeId washAreaId status entryDate")
         .populate("washTypeId", "durationMinutes")
         .sort({ entryDate: 1 })
         .lean();
@@ -223,11 +315,18 @@ export async function createWashEntry(req, res, next) {
 
     const entryNumber = await nextEntryNumber();
     const entryDate = body.entryDate ? new Date(body.entryDate) : new Date();
+    const { washAreaId, areaTokenNumber } = await resolveWashAreaAndToken(
+      washType._id,
+      entryDate,
+      body.washAreaId,
+    );
     const item = await WashEntry.create({
       entryNumber,
       customerId: customer._id,
       vehicleId: vehicle._id,
       washTypeId: washType._id,
+      washAreaId,
+      areaTokenNumber,
       employeeIds,
       driverName: body.driverName ?? vehicle.driverName,
       driverMobileNumber: body.driverMobileNumber ?? vehicle.driverMobileNumber,
