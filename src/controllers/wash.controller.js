@@ -255,6 +255,16 @@ export async function createWashEntry(req, res, next) {
     if (!vehicle) throw httpError(404, "Vehicle not found.");
     if (!washType || !washType.active) throw httpError(404, "Active wash type not found.");
     if (String(vehicle.customerId) !== String(customer._id)) throw httpError(400, "Vehicle does not belong to this customer.");
+    const hasActiveWash = await WashEntry.exists({
+      vehicleId: vehicle._id,
+      status: { $in: ["booked", "washing", "completed"] },
+    });
+    if (hasActiveWash) {
+      throw httpError(
+        409,
+        "This vehicle already has a wash entry in progress. It can be checked in again after delivery or cancellation.",
+      );
+    }
 
     const employeeIds = req.auth?.employeeId
       ? [String(req.auth.employeeId)]
