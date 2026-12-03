@@ -244,7 +244,7 @@ export async function shareWashEntryReceipt(req, res, next) {
     const [config, entry] = await Promise.all([
       readWhatsAppConfig(),
       WashEntry.findById(req.params.id)
-        .populate("customerId", "name mobileNumber")
+        .populate("customerId", "name customerType mobileNumber")
         .populate("vehicleId", "vehicleNumber driverName driverMobileNumber")
         .lean(),
     ]);
@@ -267,7 +267,11 @@ export async function shareWashEntryReceipt(req, res, next) {
 
     const candidates = [];
     if (wanted.has("company")) {
-      candidates.push({ target: "company", label: "Company", raw: config.companyNumber });
+      candidates.push({
+        target: "company",
+        label: "Business WhatsApp number",
+        raw: config.companyNumber,
+      });
     }
     if (wanted.has("driver")) {
       candidates.push({
@@ -279,7 +283,9 @@ export async function shareWashEntryReceipt(req, res, next) {
     if (wanted.has("customer")) {
       candidates.push({
         target: "customer",
-        label: entry.customerId?.name ? `Customer (${entry.customerId.name})` : "Customer",
+        label: entry.customerId?.name
+          ? `${entry.customerId.customerType === "company" ? "Company" : "Individual"} customer (${entry.customerId.name})`
+          : "Customer",
         raw: entry.customerId?.mobileNumber || "",
       });
     }
@@ -299,7 +305,7 @@ export async function shareWashEntryReceipt(req, res, next) {
           sent: false,
           error:
             candidate.target === "company"
-              ? "No company WhatsApp number is saved under Settings."
+              ? "No business WhatsApp number is saved under Settings."
               : "No valid mobile number is recorded.",
         });
         continue;

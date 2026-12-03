@@ -132,6 +132,38 @@ test("only the chosen recipient is messaged", async (t) => {
   assert.equal(payload.sent, 1);
 });
 
+test("sends to the saved number for a company customer", async (t) => {
+  const { sends } = stub(t, {
+    entry: {
+      ...ENTRY,
+      customerId: { ...ENTRY.customerId, customerType: "company" },
+    },
+  });
+
+  const { status, payload } = await callShare({ targets: ["customer"] });
+
+  assert.equal(status, 200);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].to, "+919000000001");
+  assert.equal(payload.recipients[0].label, "Company customer (SolvSutra)");
+});
+
+test("sends to the saved number for an individual customer", async (t) => {
+  const { sends } = stub(t, {
+    entry: {
+      ...ENTRY,
+      customerId: { ...ENTRY.customerId, customerType: "individual" },
+    },
+  });
+
+  const { status, payload } = await callShare({ targets: ["customer"] });
+
+  assert.equal(status, 200);
+  assert.equal(sends.length, 1);
+  assert.equal(sends[0].to, "+919000000001");
+  assert.equal(payload.recipients[0].label, "Individual customer (SolvSutra)");
+});
+
 test("the PDF goes inline and is encoded once for every recipient", async (t) => {
   const { sends } = stub(t);
 
