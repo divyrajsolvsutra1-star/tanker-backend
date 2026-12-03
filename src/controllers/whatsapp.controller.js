@@ -93,7 +93,7 @@ async function resolveDeviceId(config) {
   // make deliberately, not one to have picked silently.
   if (usable.length > 1) {
     throw badRequest(
-      "More than one WhatsApp device is verified. Choose the sending device under Settings → WhatsApp.",
+      "More than one WhatsApp device is verified. Open Settings → WhatsApp, press Test connection and pick the sending device.",
     );
   }
   deviceCache.set(config.apiKey, {
@@ -117,13 +117,9 @@ export async function getWhatsAppSettings(req, res, next) {
     res.json({
       settings: {
         enabled: config.enabled,
-        apiUrl: config.apiUrl,
         apiKeyPreview: maskApiKey(config.apiKey),
-        hasApiKey: Boolean(config.apiKey),
         deviceId: config.deviceId,
         companyNumber: config.companyNumber,
-        // Without a public URL the PDF has to travel inline as base64.
-        deliveryMode: env.publicApiUrl ? "link" : "inline",
       },
     });
   } catch (error) {
@@ -243,20 +239,23 @@ export async function shareWashEntryReceipt(req, res, next) {
       throw badRequest("The receipt PDF is too large to send over WhatsApp.", "pdfBase64");
     }
 
-    const config = await readWhatsAppConfig();
+    // The settings read and the entry lookup do not depend on each other, so
+    // they run together rather than adding up on the way to the first send.
+    const [config, entry] = await Promise.all([
+      readWhatsAppConfig(),
+      WashEntry.findById(req.params.id)
+        .populate("customerId", "name mobileNumber")
+        .populate("vehicleId", "vehicleNumber driverName driverMobileNumber")
+        .lean(),
+    ]);
     if (!config.enabled) {
       throw badRequest("WhatsApp sharing is turned off under Settings.");
     }
     if (!config.apiKey) {
       throw badRequest("WhatsApp API key is not configured. Add it under Settings.");
     }
-    const deviceId = await resolveDeviceId(config);
-
-    const entry = await WashEntry.findById(req.params.id)
-      .populate("customerId", "name mobileNumber")
-      .populate("vehicleId", "vehicleNumber driverName driverMobileNumber")
-      .lean();
     if (!entry) throw Object.assign(new Error("Wash entry not found."), { status: 404 });
+    const deviceId = await resolveDeviceId(config);
 
     // Washers may only share slips for washes they were assigned to.
     if (req.auth?.employeeId) {
@@ -323,9 +322,8 @@ export async function shareWashEntryReceipt(req, res, next) {
     // The gateway prefers pulling the file from a link, so one is published
     // when this API has a public address; otherwise the PDF goes inline.
     let shareUrl = "";
-    let share = null;
     if (env.publicApiUrl) {
-      share = await ReceiptShare.create({
+      const share = await ReceiptShare.create({
         token: crypto.randomBytes(24).toString("hex"),
         washEntryId: entry._id,
         filename: safeName,
@@ -341,28 +339,38 @@ export async function shareWashEntryReceipt(req, res, next) {
       String(caption || "").trim() ||
       `Wash slip #${entry.entryNumber} - ${entry.vehicleId?.vehicleNumber || "vehicle"}`;
 
-    // Sent one at a time: the gateway charges per message and a failure for one
-    // number must not cancel the others.
-    for (const recipient of recipients) {
-      if (!recipient.to) continue;
-      try {
-        const result = await sendMedia(config, {
-          deviceId,
-          to: recipient.to,
-          filename: safeName,
-          caption: message,
-          ...(shareUrl ? { url: shareUrl } : { base64: pdf.toString("base64"), mimetype: "application/pdf" }),
-        });
-        recipient.sent = true;
-        recipient.messageId = String(result?.whatsappMessageId || result?.data?._id || "");
-        recipient.remainingCredits = result?.remainingCredits ?? null;
-      } catch (error) {
-        recipient.error = error.message || "WhatsApp send failed.";
-      }
-    }
+    // Encoded once rather than per recipient; in link mode it is not needed.
+    const payload = shareUrl
+      ? { url: shareUrl }
+      : { base64: pdf.toString("base64"), mimetype: "application/pdf" };
 
-    // Nothing left to serve once every send has been attempted.
-    if (share) await ReceiptShare.deleteOne({ _id: share._id }).catch(() => {});
+    // All recipients at once: a send is a round trip to the gateway, and doing
+    // them one after another made the operator wait for the sum of them. Each
+    // call catches its own failure, so one bad number never cancels the rest.
+    await Promise.all(
+      recipients
+        .filter((recipient) => recipient.to)
+        .map(async (recipient) => {
+          try {
+            const result = await sendMedia(config, {
+              deviceId,
+              to: recipient.to,
+              filename: safeName,
+              caption: message,
+              ...payload,
+            });
+            recipient.sent = true;
+            recipient.messageId = String(result?.whatsappMessageId || result?.data?._id || "");
+            recipient.remainingCredits = result?.remainingCredits ?? null;
+          } catch (error) {
+            recipient.error = error.message || "WhatsApp send failed.";
+          }
+        }),
+    );
+
+    // The share row is left for its TTL to remove rather than deleted here:
+    // it keeps a delete off the response path, and the link stays valid if the
+    // gateway fetches the PDF after acknowledging the send.
 
     const sent = recipients.filter((r) => r.sent);
     res.status(sent.length ? 200 : 502).json({
