@@ -88,6 +88,13 @@ import {
   reverseJournalVoucher,
 } from "../controllers/accounting.controller.js";
 import { exportReport, listExportFormats } from "../controllers/export.controller.js";
+import {
+  getWhatsAppSettings,
+  getWhatsAppStatus,
+  saveWhatsAppSettings,
+  shareWashEntryReceipt,
+  testWhatsAppConnection,
+} from "../controllers/whatsapp.controller.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 
@@ -192,16 +199,40 @@ router.use(requireDatabase, requireAuth);
     ],
   );
   router.get("/settings", requirePermission("auditLogs", "read"), async (req, res, next) => {
-    try { const items = await Settings.find().sort({ key: 1 }).lean(); res.json({ items }); } catch (error) { next(error); }
+    try {
+      const items = await Settings.find().sort({ key: 1 }).lean();
+      // The WhatsApp gateway key is a credential; it is configured and read
+      // back through /whatsapp/settings, which only ever returns it masked.
+      res.json({
+        items: items.map((item) =>
+          item.key === "whatsapp" && item.value?.apiKey
+            ? { ...item, value: { ...item.value, apiKey: "" } }
+            : item,
+        ),
+      });
+    } catch (error) { next(error); }
   });
   router.post("/settings", requirePermission("auditLogs", "update"), async (req, res, next) => {
     try {
       const { key, value } = req.body || {};
       if (!key) throw Object.assign(new Error("Setting key is required."), { status: 400 });
+      // Writing "whatsapp" here would blank the API key, which this endpoint
+      // never hands out; PUT /whatsapp/settings preserves it instead.
+      if (key === "whatsapp") {
+        throw Object.assign(new Error("Use PUT /whatsapp/settings to change WhatsApp settings."), { status: 400 });
+      }
       const item = await Settings.findOneAndUpdate({ key }, { $set: { value } }, { upsert: true, new: true, setDefaultsOnInsert: true });
       res.json({ item });
     } catch (error) { next(error); }
   });
+  // WhatsApp gateway credentials. Read gives back a masked key; the test call
+  // proves the key works and lists the devices that can send.
+  // Anyone who may print a receipt may also ask whether it can be sent.
+  router.get("/whatsapp/status", requirePermission("receipts", "read"), getWhatsAppStatus);
+  router.get("/whatsapp/settings", requirePermission("auditLogs", "read"), getWhatsAppSettings);
+  router.put("/whatsapp/settings", requirePermission("auditLogs", "update"), saveWhatsAppSettings);
+  router.post("/whatsapp/test", requirePermission("auditLogs", "update"), testWhatsAppConnection);
+
   router.get("/audit-logs", requirePermission("auditLogs", "read"), async (req, res, next) => {
     try {
       const items = await AuditLog.find().populate("userId", "displayName email").sort({ createdAt: -1 }).limit(500).lean();
@@ -244,6 +275,13 @@ router.use(requireDatabase, requireAuth);
       res.json({ item });
     } catch (error) { next(error); }
   });
+  // Shares the printed slip over WhatsApp. The browser posts the same PDF it
+  // would print, so the message and the paper slip can never disagree.
+  router.post(
+    "/wash-entries/:id/whatsapp",
+    requirePermission("receipts", "read"),
+    shareWashEntryReceipt,
+  );
   router.put("/wash-entries/:id", requirePermission("washEntries", "update"), updateWashEntry);
   router.patch("/wash-entries/:id/status", requirePermission("washStatuses", "update"), updateWashStatus);
   router.delete("/wash-entries/:id", requirePermission("washEntries", "delete"), deleteWashEntry);

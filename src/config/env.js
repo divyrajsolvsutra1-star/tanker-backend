@@ -19,6 +19,18 @@ export const env = Object.freeze({
   frontendUrl: process.env.FRONTEND_URL ?? "http://localhost:3000",
   mfaEncryptionKey: process.env.MFA_ENCRYPTION_KEY ?? "",
   nodeEnv: process.env.NODE_ENV ?? "development",
+  // Where this API is reachable from the public internet. Set in production so
+  // the WhatsApp gateway can pull receipt PDFs from a link instead of having
+  // them inlined as base64; left blank locally, where no such link exists.
+  publicApiUrl: (process.env.PUBLIC_API_URL ?? "").trim().replace(/\/+$/, ""),
+  // Fallback WhatsApp gateway credentials. Settings -> WhatsApp overrides
+  // these, so a deployment can be reconfigured without a redeploy.
+  whatsapp: Object.freeze({
+    apiUrl: process.env.WHATSAPP_API_URL ?? "",
+    apiKey: process.env.WHATSAPP_API_KEY ?? "",
+    deviceId: process.env.WHATSAPP_DEVICE_ID ?? "",
+    companyNumber: process.env.WHATSAPP_COMPANY_NUMBER ?? "",
+  }),
 });
 
 export function isAllowedOrigin(origin) {

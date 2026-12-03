@@ -31,7 +31,16 @@ app.use(
     credentials: true,
   }),
 );
-app.use(express.json({ limit: "1mb" }));
+// A receipt shared over WhatsApp arrives as a base64 PDF, which needs more
+// headroom than anything else the API accepts; every other route keeps the
+// tight limit so a stray large body is rejected before it is parsed.
+const standardJson = express.json({ limit: "1mb" });
+const receiptJson = express.json({ limit: "8mb" });
+const RECEIPT_UPLOAD_PATH = /^\/api\/wash-entries\/[^/]+\/whatsapp\/?$/;
+
+app.use((req, res, next) =>
+  RECEIPT_UPLOAD_PATH.test(req.path) ? receiptJson(req, res, next) : standardJson(req, res, next),
+);
 app.use("/api", requireSameOrigin);
 app.use("/api", apiRouter);
 app.use(notFound);
