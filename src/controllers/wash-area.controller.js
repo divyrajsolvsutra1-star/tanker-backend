@@ -11,11 +11,10 @@ function httpError(status, message, field) {
 }
 
 /**
- * Validates the wash types being attached to an area: they must exist, and
- * none may already belong to another bay. One service in two bays would
- * make a booking's queue ambiguous.
+ * Validates the wash types being attached to an area. A service may be
+ * assigned to multiple areas; bookings select which bay's queue to join.
  */
-async function resolveWashTypeIds(rawIds, excludeAreaId) {
+async function resolveWashTypeIds(rawIds) {
   if (rawIds === undefined) return undefined;
   if (!Array.isArray(rawIds)) {
     throw httpError(400, "Wash services must be sent as a list.", "washTypeIds");
@@ -30,23 +29,6 @@ async function resolveWashTypeIds(rawIds, excludeAreaId) {
   const found = await WashType.find({ _id: { $in: ids } }).select("_id name").lean();
   if (found.length !== ids.length) {
     throw httpError(400, "One or more selected wash services no longer exist.", "washTypeIds");
-  }
-
-  const clash = await WashArea.findOne({
-    washTypeIds: { $in: ids },
-    ...(excludeAreaId ? { _id: { $ne: excludeAreaId } } : {}),
-  })
-    .select("name washTypeIds")
-    .lean();
-
-  if (clash) {
-    const takenId = clash.washTypeIds.map(String).find((id) => ids.includes(id));
-    const takenName = found.find((type) => String(type._id) === takenId)?.name || "A wash service";
-    throw httpError(
-      409,
-      `'${takenName}' is already handled by wash area '${clash.name}'. Remove it there first.`,
-      "washTypeIds",
-    );
   }
 
   return ids;
@@ -147,7 +129,7 @@ export async function updateWashArea(req, res, next) {
     if (body.description !== undefined) update.description = String(body.description).trim();
     if (body.status !== undefined) update.status = body.status === "inactive" ? "inactive" : "active";
 
-    const washTypeIds = await resolveWashTypeIds(body.washTypeIds, before._id);
+    const washTypeIds = await resolveWashTypeIds(body.washTypeIds);
     if (washTypeIds !== undefined) update.washTypeIds = washTypeIds;
 
     const item = await WashArea.findByIdAndUpdate(before._id, update, {

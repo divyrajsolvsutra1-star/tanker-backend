@@ -1,10 +1,8 @@
 import mongoose from "mongoose";
 
 /**
- * A physical washing bay. Each area runs its own queue, so a tanker booked for
- * a service handled in one area never waits behind a tanker in another area.
- * A wash type belongs to at most one area - that is what makes the area of a
- * booking unambiguous.
+ * A physical washing bay with its own queue. A service may run in multiple
+ * areas; each booking is assigned to one specific area's queue.
  */
 const washAreaSchema = new mongoose.Schema({
   name: { type: String, required: true, trim: true, maxlength: 100 },
