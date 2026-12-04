@@ -154,14 +154,15 @@ export async function getCustomerLedger(req,res,next) {
     const events=[
       ...creditEntries.map((entry)=>({date:entry.entryDate,type:"Wash Charge",reference:entry.entryNumber,debit:entry.savedRate,credit:0})),
       ...payments.map((payment)=>({date:payment.paymentDate,type:"Payment",reference:payment.receiptNumber,debit:0,credit:payment.amount})),
-      ...immediateEntries.map((entry)=>({date:entry.entryDate,type:"Immediate Wash (Paid at Counter)",reference:entry.entryNumber,debit:0,credit:0})),
+      ...immediateEntries.map((entry)=>({date:entry.entryDate,type:"Immediate Wash (Paid at Counter)",reference:entry.entryNumber,debit:0,credit:entry.savedRate,balanceChange:0})),
     ].sort((a,b)=>new Date(a.date)-new Date(b.date));
 
     let balance=customer.openingBalance||0;
     const lines=[{date:customer.createdAt,type:"Opening Balance",reference:"Opening",debit:customer.openingBalance||0,credit:0,balance}];
     events.forEach((event)=>{
-      balance+=event.debit-event.credit;
-      lines.push({...event,balance});
+      const {balanceChange,...line}=event;
+      balance+=balanceChange ?? (event.debit-event.credit);
+      lines.push({...line,balance});
     });
     const advance=payments.reduce((sum,p)=>sum+(p.unallocatedAmount||0),0);
     const pending=pendingEntries.filter((e)=>e.outstanding>0);
