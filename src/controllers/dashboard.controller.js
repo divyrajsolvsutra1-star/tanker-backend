@@ -7,6 +7,7 @@ import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { BankAccount } from "../models/bank-account.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { Account } from "../models/accounting.model.js";
+import { washEntryTotal } from "../utils/wash-billing.js";
 
 const DASHBOARD_PERIODS = ["today", "last30", "month", "year", "all", "custom"];
 
@@ -97,12 +98,13 @@ function getTrendMatch(period, start, end, now) {
 }
 
 function moneyTrendPipeline(field, dateFilter, format, timezone, extraMatch = {}, amountField = "amount") {
+  const amountExpression = typeof amountField === "string" ? `$${amountField}` : amountField;
   return [
     { $match: { ...extraMatch, [field]: dateFilter } },
     {
       $group: {
         _id: { $dateToString: { format, date: `$${field}`, timezone } },
-        total: { $sum: `$${amountField}` },
+        total: { $sum: amountExpression },
       },
     },
   ];
@@ -164,23 +166,23 @@ export async function getDashboard(req, res, next) {
         { $group: { _id: "$category", total: { $sum: "$amount" } } },
         { $sort: { total: -1 } },
       ]),
-      LedgerPayment.aggregate([{ $match: { paymentDate: periodDateFilter } }, { $group: { _id: "$paymentMethod", total: { $sum: "$amount" } } }]),
+      LedgerPayment.aggregate([{ $match: { status: { $ne: "cancelled" }, paymentDate: periodDateFilter } }, { $group: { _id: "$paymentMethod", total: { $sum: "$amount" } } }]),
       WashEntry.aggregate([
         { $match: { entryDate: periodDateFilter, paymentType: "immediate", status: { $ne: "cancelled" } } },
-        { $group: { _id: "$paymentMethod", total: { $sum: "$savedRate" } } },
+        { $group: { _id: "$paymentMethod", total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
       ]),
       BankAccount.find({active:true}).lean(),
       WashType.find({active:true}).lean(),
       WashEntry.find({ entryDate: periodDateFilter }).populate("washTypeId").lean(),
-      LedgerPayment.aggregate(moneyTrendPipeline("paymentDate", trendDateFilter, trendFormat, timezone)),
+      LedgerPayment.aggregate(moneyTrendPipeline("paymentDate", trendDateFilter, trendFormat, timezone, { status: { $ne: "cancelled" } })),
       WashEntry.aggregate(moneyTrendPipeline("entryDate", trendDateFilter, trendFormat, timezone, {
         paymentType: "immediate",
         status: { $ne: "cancelled" },
-      }, "savedRate")),
+      }, { $ifNull: ["$totalAmount", "$savedRate"] })),
       Expense.aggregate(moneyTrendPipeline("expenseDate", trendDateFilter, trendFormat, timezone, { status: "active" })),
       // This calendar month's collections, always shown regardless of the
       // selected dashboard period.
-      LedgerPayment.aggregate([{ $match: { paymentDate: { $gte: monthStart, $lte: now } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
+      LedgerPayment.aggregate([{ $match: { status: { $ne: "cancelled" }, paymentDate: { $gte: monthStart, $lte: now } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       WashEntry.aggregate([
         {
           $match: {
@@ -189,7 +191,7 @@ export async function getDashboard(req, res, next) {
             status: { $ne: "cancelled" },
           },
         },
-        { $group: { _id: null, total: { $sum: "$savedRate" } } },
+        { $group: { _id: null, total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
       ]),
       // Washer leaderboard. A wash can be handled by a team, so every assigned
       // employee is credited with the full wash; counts can exceed the entry
@@ -228,10 +230,10 @@ export async function getDashboard(req, res, next) {
           paymentType:"credit",
           status:{ $ne:"cancelled" },
         } },
-        { $group:{ _id:null,total:{ $sum:"$savedRate" } } }
+        { $group:{ _id:null,total:{ $sum:{ $ifNull:["$totalAmount","$savedRate"] } } } }
       ]),
       LedgerPayment.aggregate([
-        { $match:{ customerId:{ $in:customers.map((customer)=>customer._id) } } },
+        { $match:{ status:{ $ne:"cancelled" }, customerId:{ $in:customers.map((customer)=>customer._id) } } },
         { $group:{ _id:null,total:{ $sum:"$amount" } } }
       ])
     ]);
@@ -302,10 +304,10 @@ export async function getDashboard(req, res, next) {
     const [creditEntryTotals, paymentTotals, overdueEntries] = await Promise.all([
       WashEntry.aggregate([
         { $match: { customerId: { $in: customers.map((c) => c._id) }, paymentType: "credit", status: { $ne: "cancelled" } } },
-        { $group: { _id: "$customerId", total: { $sum: "$savedRate" } } },
+        { $group: { _id: "$customerId", total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
       ]),
       LedgerPayment.aggregate([
-        { $match: { customerId: { $in: customers.map((c) => c._id) } } },
+        { $match: { status: { $ne: "cancelled" }, customerId: { $in: customers.map((c) => c._id) } } },
         { $group: { _id: "$customerId", total: { $sum: "$amount" } } },
       ]),
       WashEntry.find({
@@ -316,14 +318,14 @@ export async function getDashboard(req, res, next) {
     ]);
     const overdueEntryIds = overdueEntries.map((e) => e._id);
     const overdueAllocations = await LedgerPayment.aggregate([
-      { $match: { "allocations.washEntryId": { $in: overdueEntryIds } } },
+      { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": { $in: overdueEntryIds } } },
       { $unwind: "$allocations" },
       { $match: { "allocations.washEntryId": { $in: overdueEntryIds } } },
       { $group: { _id: "$allocations.washEntryId", total: { $sum: "$allocations.amount" } } },
     ]);
     const allocatedByEntry = Object.fromEntries(overdueAllocations.map((r) => [String(r._id), r.total]));
     const unpaidOverdueEntries = overdueEntries.filter(
-      (entry) => entry.savedRate - (allocatedByEntry[String(entry._id)] || 0) > 0.001,
+      (entry) => washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0) > 0.001,
     );
     const creditByCustomer = Object.fromEntries(creditEntryTotals.map((r) => [String(r._id), r.total]));
     const paidByCustomer = Object.fromEntries(paymentTotals.map((r) => [String(r._id), r.total]));
@@ -342,7 +344,7 @@ export async function getDashboard(req, res, next) {
       const key = String(entry.customerId?._id || entry.customerId);
       const existing = overdueByCustomer.get(key) || { customerName: entry.customerId?.name || "Customer", count: 0, amount: 0 };
       existing.count += 1;
-      existing.amount += entry.savedRate - (allocatedByEntry[String(entry._id)] || 0);
+      existing.amount += washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0);
       overdueByCustomer.set(key, existing);
     }
     for (const [customerId, info] of overdueByCustomer.entries()) {

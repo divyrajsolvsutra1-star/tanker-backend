@@ -4,6 +4,7 @@ import { ReceiptShare } from "../src/models/receipt-share.model.js";
 import { Settings } from "../src/models/settings.model.js";
 import { WashEntry } from "../src/models/wash-entry.model.js";
 import { shareWashEntryReceipt } from "../src/controllers/whatsapp.controller.js";
+import { validateCertificateVerification } from "../src/controllers/wash.controller.js";
 
 /** A minimal PDF, which is all the controller checks the payload is. */
 const PDF_BASE64 = Buffer.from("%PDF-1.4\n%%EOF\n", "latin1").toString("base64");
@@ -78,7 +79,11 @@ function stub(t, { settings = {}, sendDelayMs = 0, failFor = null, entry = ENTRY
 
 /** Runs the controller and resolves with whatever it sent to the client. */
 function callShare(body = {}, auth = { _id: "user1" }) {
-  const req = { params: { id: "entry1" }, body: { pdfBase64: PDF_BASE64, ...body }, auth };
+  const req = {
+    params: { id: "entry1" },
+    body: { pdfBase64: PDF_BASE64, receiptFormat: "thermal", ...body },
+    auth,
+  };
   return new Promise((resolve, reject) => {
     const res = {
       statusCode: 200,
@@ -199,6 +204,51 @@ test("a rejected PDF never reaches the gateway", async (t) => {
     /could not be read/,
   );
   assert.equal(sends.length, 0);
+});
+
+test("an unverified cleaning certificate cannot be shared", async (t) => {
+  const { sends } = stub(t);
+
+  await assert.rejects(
+    () => callShare({ receiptFormat: "certificate", targets: ["company"] }),
+    /Verify the cleaning certificate/,
+  );
+  assert.equal(sends.length, 0);
+});
+
+test("certificate verification requires all checklist answers but permits No and N/A", () => {
+  const answers = Array(11).fill("yes");
+  answers[2] = "no";
+  answers[3] = "na";
+
+  assert.doesNotThrow(() => validateCertificateVerification(answers, true));
+  assert.doesNotThrow(() =>
+    validateCertificateVerification(["", ...answers.slice(1)], false),
+  );
+  assert.throws(
+    () => validateCertificateVerification(["", ...answers.slice(1)], true),
+    /Answer every checklist step/,
+  );
+  assert.throws(
+    () => validateCertificateVerification(["bad", ...answers.slice(1)], false),
+    /Each checklist step/,
+  );
+});
+
+test("the wash-entry schema accepts saved Yes, No, N/A, and unanswered checklist values", async () => {
+  const entry = new WashEntry({
+    entryNumber: "TW-CERT-TEST",
+    customerId: "507f1f77bcf86cd799439011",
+    vehicleId: "507f1f77bcf86cd799439012",
+    washTypeId: "507f1f77bcf86cd799439013",
+    savedRate: 0,
+    paymentType: "immediate",
+    certificateVerification: {
+      answers: ["yes", "no", "na", ...Array(8).fill("")],
+    },
+  });
+
+  await entry.validate();
 });
 
 test("sharing switched off in Settings blocks the send", async (t) => {

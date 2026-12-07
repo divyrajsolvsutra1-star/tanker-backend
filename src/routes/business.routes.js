@@ -29,6 +29,7 @@ import {
   listWashEntries,
   updateWashStatus,
   updateWashEntry,
+  updateWashEntryCertificateVerification,
 } from "../controllers/wash.controller.js";
 import { getDashboard } from "../controllers/dashboard.controller.js";
 import {
@@ -39,6 +40,7 @@ import {
 import {
   createCustomerPayment,
   listCustomerPayments,
+  cancelCustomerPayment,
   getCustomerLedger,
   getCustomerCreditStatus,
   getSalaryRegister,
@@ -97,6 +99,7 @@ import {
 } from "../controllers/whatsapp.controller.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
+import { isValidEmail, isValidGst } from "../utils/validators.js";
 
 const router = Router();
 router.use(requireDatabase, requireAuth);
@@ -214,12 +217,31 @@ router.use(requireDatabase, requireAuth);
   });
   router.post("/settings", requirePermission("auditLogs", "update"), async (req, res, next) => {
     try {
-      const { key, value } = req.body || {};
+      let { key, value } = req.body || {};
       if (!key) throw Object.assign(new Error("Setting key is required."), { status: 400 });
       // Writing "whatsapp" here would blank the API key, which this endpoint
       // never hands out; PUT /whatsapp/settings preserves it instead.
       if (key === "whatsapp") {
         throw Object.assign(new Error("Use PUT /whatsapp/settings to change WhatsApp settings."), { status: 400 });
+      }
+      if (key === "business" && value?.gstNumber && !isValidGst(String(value.gstNumber).trim().toUpperCase())) {
+        throw Object.assign(new Error("Business GST number must be a valid 15-character GSTIN."), { status: 400 });
+      }
+      if (key === "business" && value?.panNumber && !/^[A-Z]{5}[0-9]{4}[A-Z]$/.test(String(value.panNumber).trim().toUpperCase())) {
+        throw Object.assign(new Error("Business PAN number must be a valid 10-character PAN."), { status: 400 });
+      }
+      if (key === "business" && value?.email && !isValidEmail(String(value.email).trim())) {
+        throw Object.assign(new Error("Business email must be valid."), { status: 400 });
+      }
+      if (key === "business" && value && typeof value === "object" && value.gstNumber) {
+        value = { ...value, gstNumber: String(value.gstNumber).trim().toUpperCase() };
+      }
+      if (key === "business" && value && typeof value === "object") {
+        value = {
+          ...value,
+          ...(value.panNumber ? { panNumber: String(value.panNumber).trim().toUpperCase() } : {}),
+          ...(value.email ? { email: String(value.email).trim().toLowerCase() } : {}),
+        };
       }
       const item = await Settings.findOneAndUpdate({ key }, { $set: { value } }, { upsert: true, new: true, setDefaultsOnInsert: true });
       res.json({ item });
@@ -252,7 +274,7 @@ router.use(requireDatabase, requireAuth);
       const query = WashEntry.findOne(filter);
       if (req.auth?.employeeId) {
         query
-          .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+          .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName cargoName status statusHistory entryDate")
           .populate("customerId", "name")
           .populate({
             path: "vehicleId",
@@ -283,11 +305,17 @@ router.use(requireDatabase, requireAuth);
     shareWashEntryReceipt,
   );
   router.put("/wash-entries/:id", requirePermission("washEntries", "update"), updateWashEntry);
+  router.patch(
+    "/wash-entries/:id/certificate-verification",
+    requirePermission("washStatuses", "update"),
+    updateWashEntryCertificateVerification,
+  );
   router.patch("/wash-entries/:id/status", requirePermission("washStatuses", "update"), updateWashStatus);
   router.delete("/wash-entries/:id", requirePermission("washEntries", "delete"), deleteWashEntry);
 
   router.get("/ledger/payments", requirePermission("customerLedger", "read"), listCustomerPayments);
   router.post("/ledger/payments", requirePermission("customerLedger", "create"), createCustomerPayment);
+  router.delete("/ledger/payments/:id", requirePermission("customerLedger", "delete"), cancelCustomerPayment);
   router.get("/customers/:customerId/credit-status", requirePermission("customerLedger", "read"), getCustomerCreditStatus);
   router.get("/ledger/:customerId", requirePermission("customerLedger", "read"), getCustomerLedger);
 

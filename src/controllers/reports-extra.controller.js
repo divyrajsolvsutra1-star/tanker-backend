@@ -1,6 +1,7 @@
 import { Account, Journal } from "../models/accounting.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
+import { washEntryTotal } from "../utils/wash-billing.js";
 import { Employee } from "../models/employee.model.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
@@ -160,13 +161,13 @@ export async function getVehicleHistoryReport(req, res, next) {
         washes: [],
       };
       bucket.washCount += 1;
-      bucket.totalAmount += entry.savedRate;
+      bucket.totalAmount += washEntryTotal(entry);
       if (!bucket.lastWashDate || entry.entryDate > bucket.lastWashDate) bucket.lastWashDate = entry.entryDate;
       bucket.washes.push({
         date: entry.entryDate,
         entryNumber: entry.entryNumber,
         washType: entry.washTypeId?.name || "-",
-        amount: entry.savedRate,
+        amount: washEntryTotal(entry),
         status: entry.status,
         paymentType: entry.paymentType,
       });
@@ -258,7 +259,7 @@ export async function getOverdueReport(req, res, next) {
     const entryIds = overdueEntries.map((e) => e._id);
     const allocations = entryIds.length
       ? await LedgerPayment.aggregate([
-          { $match: { "allocations.washEntryId": { $in: entryIds } } },
+          { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": { $in: entryIds } } },
           { $unwind: "$allocations" },
           { $match: { "allocations.washEntryId": { $in: entryIds } } },
           { $group: { _id: "$allocations.washEntryId", total: { $sum: "$allocations.amount" } } },
@@ -268,7 +269,7 @@ export async function getOverdueReport(req, res, next) {
 
     const byCustomer = new Map();
     for (const entry of overdueEntries) {
-      const outstanding = entry.savedRate - (allocatedByEntry[String(entry._id)] || 0);
+      const outstanding = washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0);
       if (outstanding <= 0.001) continue;
 
       const key = String(entry.customerId?._id ?? entry.customerId);
@@ -290,7 +291,7 @@ export async function getOverdueReport(req, res, next) {
         entryDate: entry.entryDate,
         dueDate: entry.dueDate,
         daysOverdue: Math.floor((asOf - new Date(entry.dueDate)) / 86400000),
-        amount: entry.savedRate,
+        amount: washEntryTotal(entry),
         outstanding,
       });
       byCustomer.set(key, bucket);
@@ -314,6 +315,7 @@ export async function getOverdueReport(req, res, next) {
 export async function getCollectionReport(req, res, next) {
   try {
     const { fromDate, toDate, filter } = dateRange(req, "paymentDate");
+    filter.status = { $ne: "cancelled" };
     if (req.query.paymentMethod) filter.paymentMethod = req.query.paymentMethod;
 
     const payments = await LedgerPayment.find(filter)

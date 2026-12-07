@@ -14,6 +14,7 @@ const ledgerPaymentSchema = new mongoose.Schema({
   allocations: [allocationSchema],
   unallocatedAmount: { type: Number, default: 0, min: 0 },
   paymentDate: { type: Date, default: Date.now },
+  status: { type: String, enum: ["active", "cancelled"], default: "active" },
   idempotencyKey: { type: String, trim: true, index: true },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
 }, { timestamps: true });

@@ -6,6 +6,7 @@ import { Expense } from "../models/expense.model.js";
 import { SalaryTransaction } from "../models/salary.model.js";
 import { Customer } from "../models/customer.model.js";
 import { Employee } from "../models/employee.model.js";
+import { washEntryTotal } from "../utils/wash-billing.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
@@ -50,6 +51,67 @@ async function getAccountBalances(fromDate, toDate) {
   return balances;
 }
 
+export function calculateProfitAndLoss(balances) {
+  const incomes = Object.values(balances)
+    .filter((account) => account.type === "income")
+    .map((account) => ({ ...account, balance: account.credit - account.debit }));
+  const expenses = Object.values(balances)
+    .filter((account) => account.type === "expense")
+    .map((account) => ({ ...account, balance: account.debit - account.credit }));
+  const totalIncome = incomes.reduce((sum, account) => sum + account.balance, 0);
+  const totalExpense = expenses.reduce((sum, account) => sum + account.balance, 0);
+  return { incomes, expenses, totalIncome, totalExpense, netProfit: totalIncome - totalExpense };
+}
+
+export function buildGeneralLedgerStatement(account, journals, fromDate) {
+  const debitNormal = account.type === "asset" || account.type === "expense";
+  let balance = Number(account.openingBalance) || 0;
+  const lines = [];
+  let openingLineAdded = false;
+  const addOpeningLine = (date, voucherNumber) => {
+    const debit = debitNormal ? Math.max(balance, 0) : Math.max(-balance, 0);
+    const credit = debitNormal ? Math.max(-balance, 0) : Math.max(balance, 0);
+    lines.push({ date, voucherNumber, debit, credit, balance });
+    openingLineAdded = true;
+  };
+  if (!fromDate) addOpeningLine(account.createdAt, "Opening Balance");
+
+  for (const journal of journals) {
+    const journalDate = new Date(journal.date);
+    const accountLines = (journal.lines || []).filter((line) => {
+      const accountId = line.accountId?._id ?? line.accountId;
+      return String(accountId) === String(account._id);
+    });
+    if (fromDate && journalDate < fromDate) {
+      for (const line of accountLines) {
+        balance += debitNormal
+          ? (line.debit || 0) - (line.credit || 0)
+          : (line.credit || 0) - (line.debit || 0);
+      }
+      continue;
+    }
+
+    if (fromDate && !openingLineAdded) {
+      addOpeningLine(fromDate, "Opening Balance B/F");
+    }
+    for (const line of accountLines) {
+      balance += debitNormal
+        ? (line.debit || 0) - (line.credit || 0)
+        : (line.credit || 0) - (line.debit || 0);
+      lines.push({
+        date: journal.date,
+        voucherNumber: journal.voucherNumber,
+        narration: journal.narration,
+        debit: line.debit,
+        credit: line.credit,
+        balance,
+      });
+    }
+  }
+  if (fromDate && !openingLineAdded) addOpeningLine(fromDate, "Opening Balance B/F");
+  return { lines, closingBalance: balance };
+}
+
 export async function getTrialBalance(req, res, next) {
   try {
     const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
@@ -86,12 +148,8 @@ export async function getProfitAndLoss(req, res, next) {
 
     const balances = await getAccountBalances(fromDate, toDate);
 
-    const incomes = Object.values(balances).filter(b => b.type === "income");
-    const expenses = Object.values(balances).filter(b => b.type === "expense");
-
-    const totalIncome = incomes.reduce((sum, acc) => sum + acc.balance, 0);
-    const totalExpense = expenses.reduce((sum, acc) => sum + acc.balance, 0);
-    const netProfit = totalIncome - totalExpense;
+    const { incomes, expenses, totalIncome, totalExpense, netProfit } =
+      calculateProfitAndLoss(balances);
 
     res.json({
       report: "Profit & Loss Statement",
@@ -161,39 +219,11 @@ export async function getGeneralLedger(req, res, next) {
     const journals = await Journal.find({
       "lines.accountId": account._id,
       status: "posted",
-      ...(fromDate || toDate) && { date: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) } }
+      ...(toDate && { date: { $lte: toDate } })
     }).populate("lines.accountId").sort({ date: 1 }).lean();
 
-    let balance = account.openingBalance || 0;
-    const lines = [];
-
-    lines.push({
-      date: account.createdAt,
-      voucherNumber: "Opening Balance",
-      debit: account.type === "asset" || account.type === "expense" ? balance : 0,
-      credit: account.type !== "asset" && account.type !== "expense" ? balance : 0,
-      balance
-    });
-
-    for (const journal of journals) {
-      for (const line of journal.lines) {
-        if (String(line.accountId._id) === String(account._id)) {
-          if (account.type === "asset" || account.type === "expense") {
-            balance = balance + (line.debit || 0) - (line.credit || 0);
-          } else {
-            balance = balance + (line.credit || 0) - (line.debit || 0);
-          }
-          lines.push({
-            date: journal.date,
-            voucherNumber: journal.voucherNumber,
-            narration: journal.narration,
-            debit: line.debit,
-            credit: line.credit,
-            balance
-          });
-        }
-      }
-    }
+    const { lines, closingBalance } =
+      buildGeneralLedgerStatement(account, journals, fromDate);
 
     res.json({
       report: "General Ledger",
@@ -201,7 +231,7 @@ export async function getGeneralLedger(req, res, next) {
       fromDate,
       toDate,
       lines,
-      closingBalance: balance
+      closingBalance
     });
   } catch (error) { next(error); }
 }
@@ -488,10 +518,11 @@ export async function getCustomerWiseReport(req, res, next) {
         };
       }
       byCustomer[custId].count++;
-      byCustomer[custId].totalAmount += entry.savedRate;
+      byCustomer[custId].totalAmount += washEntryTotal(entry);
     });
 
     const payments = await LedgerPayment.find({
+      status: { $ne: "cancelled" },
       paymentDate: { $gte: fromDate, $lte: toDate }
     }).lean();
 

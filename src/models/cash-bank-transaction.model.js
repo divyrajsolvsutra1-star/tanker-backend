@@ -1,7 +1,7 @@
 import mongoose from "mongoose";
 
 const cashBankTransactionSchema = new mongoose.Schema({
-  type: { type: String, enum: ["cash_in","cash_out","bank_in","bank_out","cash_to_bank","bank_to_cash","bank_to_bank","upi_in"], required: true },
+  type: { type: String, enum: ["cash_in","cash_out","bank_in","bank_out","cash_to_bank","bank_to_cash","bank_to_bank","upi_in","upi_out"], required: true },
   amount: { type: Number, required: true, min: 0 },
   transactionDate: { type: Date, default: Date.now },
   description: { type: String, trim: true, maxlength: 500 },

@@ -3,18 +3,33 @@ import { Customer } from "../models/customer.model.js";
 import { Vehicle } from "../models/vehicle.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { WashArea } from "../models/wash-area.model.js";
+import { Cargo } from "../models/cargo.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { Account, Journal } from "../models/accounting.model.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { Employee } from "../models/employee.model.js";
+import { Settings } from "../models/settings.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
 import { hasPermission, ownershipFilter } from "../middleware/auth.js";
-import { getCustomerOutstanding } from "../utils/customer-outstanding.js";
+import {
+  calculateCustomerCreditPosition,
+  getCustomerOutstanding,
+} from "../utils/customer-outstanding.js";
+import { calculateWashBilling, resolveWashEntryBillingMode } from "../utils/wash-billing.js";
 
 const CREDIT_PERIOD_DAYS_BY_TERM = { immediate: 0, "15_days": 15, "30_days": 30, other: 0 };
+const CERTIFICATE_CHECKLIST_LENGTH = 11;
+const CERTIFICATE_ANSWER_VALUES = new Set(["", "yes", "no", "na"]);
+const CERTIFICATE_VERIFIER_ROLES = new Set([
+  "owner_admin",
+  "admin",
+  "manager",
+  "washer",
+  "washer_employee",
+]);
 
 function resolveDueDate(entryDate, customer) {
   const days = Number(customer.creditPeriod) > 0
@@ -27,6 +42,31 @@ function resolveDueDate(entryDate, customer) {
 }
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
+
+export function validateCertificateVerification(answers, verify) {
+  if (!Array.isArray(answers) || answers.length !== CERTIFICATE_CHECKLIST_LENGTH) {
+    throw httpError(400, "The certificate checklist must contain all 11 steps.");
+  }
+  if (answers.some((answer) => typeof answer !== "string" || !CERTIFICATE_ANSWER_VALUES.has(answer))) {
+    throw httpError(400, "Each checklist step must be Yes, No, N/A, or unanswered.");
+  }
+  if (typeof verify !== "boolean") {
+    throw httpError(400, "Choose whether to save progress or mark the certificate verified.");
+  }
+  if (verify && answers.some((answer) => !answer)) {
+    throw httpError(400, "Answer every checklist step before verifying the certificate.");
+  }
+  return answers;
+}
+
+export function validateCertificateVerificationStatus(status, verify) {
+  if (verify && !["completed", "delivered"].includes(status)) {
+    throw httpError(409, "Complete the wash before verifying its cleaning certificate.");
+  }
+  if (!verify && !["washing", "completed", "delivered"].includes(status)) {
+    throw httpError(409, "Start the wash before saving its certificate checklist.");
+  }
+}
 
 export function planPaymentAdjustmentAfterWashEntryDelete(payment, washEntryId) {
   const removedAmount = payment.allocations
@@ -198,7 +238,7 @@ export async function listWashEntries(req, res, next) {
     const washQuery = WashEntry.find(filter);
     if (req.auth?.employeeId) {
       washQuery
-        .select("_id entryNumber customerId vehicleId washTypeId washAreaId areaTokenNumber employeeIds driverName status entryDate")
+        .select("_id entryNumber customerId vehicleId washTypeId washAreaId areaTokenNumber employeeIds driverName cargoName certificateVerification status statusHistory entryDate")
         .populate("customerId", "name")
         .populate({
           path: "vehicleId",
@@ -207,7 +247,8 @@ export async function listWashEntries(req, res, next) {
         })
         .populate("washTypeId", "name durationMinutes")
         .populate("washAreaId", "name code")
-        .populate("employeeIds", "name");
+        .populate("employeeIds", "name")
+        .populate("certificateVerification.verifiedBy", "displayName");
     } else {
       washQuery
         .populate("customerId")
@@ -215,7 +256,8 @@ export async function listWashEntries(req, res, next) {
           path: "vehicleId",
           populate: { path: "customerId", select: "name customerType" },
         })
-        .populate("washTypeId washAreaId employeeIds");
+        .populate("washTypeId washAreaId employeeIds")
+        .populate("certificateVerification.verifiedBy", "displayName");
     }
 
     const [items,total] = await Promise.all([
@@ -246,14 +288,28 @@ export async function createWashEntry(req, res, next) {
     await ensureDefaultAccounts();
     const body = req.body ?? {};
     if (!body.customerId || !body.washTypeId) throw httpError(400, "Customer and wash type are required.");
-    const [customer, vehicle, washType] = await Promise.all([
+    if (body.cargoName !== undefined && typeof body.cargoName !== "string") {
+      throw httpError(400, "Previous cargo must be text.");
+    }
+    const cargoName = String(body.cargoName ?? "").trim();
+    if (cargoName.length > 150) {
+      throw httpError(400, "Previous cargo cannot exceed 150 characters.");
+    }
+    if (body.cargoId && !mongoose.isValidObjectId(body.cargoId)) {
+      throw httpError(400, "Selected previous cargo is invalid.");
+    }
+    const [customer, vehicle, washType, cargo] = await Promise.all([
       Customer.findById(body.customerId),
       Vehicle.findById(body.vehicleId),
-      WashType.findById(body.washTypeId)
+      WashType.findById(body.washTypeId),
+      body.cargoId ? Cargo.findById(body.cargoId) : null,
     ]);
     if (!customer) throw httpError(404, "Customer not found.");
     if (!vehicle) throw httpError(404, "Vehicle not found.");
     if (!washType || !washType.active) throw httpError(404, "Active wash type not found.");
+    if (body.cargoId && (!cargo || cargo.status !== "active")) {
+      throw httpError(400, "Selected previous cargo is not active.");
+    }
     if (String(vehicle.customerId) !== String(customer._id)) throw httpError(400, "Vehicle does not belong to this customer.");
     const hasActiveWash = await WashEntry.exists({
       vehicleId: vehicle._id,
@@ -290,10 +346,25 @@ export async function createWashEntry(req, res, next) {
 
     const companyRate = washType.rates?.find((rate) => String(rate.customerId) === String(customer._id));
     // A rate is only "configured" when a company rate or a base rate exists.
-    const configuredRate = companyRate?.amount ?? (washType.baseRate > 0 ? washType.baseRate : undefined);
+    const rawConfiguredRate = companyRate?.amount ?? (washType.baseRate > 0 ? washType.baseRate : undefined);
+    const configuredRate = rawConfiguredRate === undefined
+      ? undefined
+      : Math.round((Number(rawConfiguredRate) + Number.EPSILON) * 100) / 100;
     const hasConfiguredRate = configuredRate !== undefined;
-    const savedRate = body.savedRate !== undefined ? Number(body.savedRate) : Number(configuredRate ?? 0);
-    if (!Number.isFinite(savedRate) || savedRate < 0) throw httpError(400, "A valid wash rate is required.");
+    const requestedRate = body.savedRate !== undefined ? Number(body.savedRate) : Number(configuredRate ?? 0);
+    if (!Number.isFinite(requestedRate) || requestedRate < 0) throw httpError(400, "A valid wash rate is required.");
+    const savedRate = Math.round((requestedRate + Number.EPSILON) * 100) / 100;
+    const billingMode = resolveWashEntryBillingMode(customer, body.billingMode);
+    const businessSetting = billingMode === "gst"
+      ? await Settings.findOne({ key: "business" }).select("value").lean()
+      : null;
+    const billing = calculateWashBilling({
+      amount: savedRate,
+      billingMode,
+      gstRate: body.gstRate,
+      customerGstNumber: customer.gstNumber,
+      sellerGstNumber: businessSetting?.value?.gstNumber,
+    });
 
     // Typing a price when none is configured is not an override - there is no
     // agreed rate to deviate from. An override is deviating from a rate that
@@ -313,27 +384,32 @@ export async function createWashEntry(req, res, next) {
     let creditSnapshot;
     if (paymentType === "credit") {
       const outstandingBefore = await getCustomerOutstanding(customer._id, customer.openingBalance);
-      const hasLimit = Number(customer.creditLimit) > 0;
-      if (hasLimit && outstandingBefore + savedRate > customer.creditLimit) creditApprovalStatus = "pending";
-      // Record the credit position this wash leaves the customer in.
-      const outstandingAfter = outstandingBefore + savedRate;
+      const position = calculateCustomerCreditPosition(
+        customer.creditLimit,
+        outstandingBefore,
+        billing.totalAmount,
+      );
+      if (position.creditLimit <= 0) {
+        throw httpError(
+          409,
+          "A positive credit limit must be set for this customer before using credit. Choose immediate payment or set the limit in the customer credit panel.",
+        );
+      }
+      if (position.exceedsLimit) {
+        throw httpError(
+          409,
+          `Credit limit exceeded. ₹${position.remaining.toLocaleString("en-IN")} remains; use immediate payment or update the customer limit.`,
+        );
+      }
       creditSnapshot = {
-        limit: Number(customer.creditLimit) || 0,
-        outstandingAfter,
-        remainingAfter: hasLimit ? Number(customer.creditLimit) - outstandingAfter : null,
+        limit: position.creditLimit,
+        outstandingAfter: position.projectedBalance,
+        remainingAfter: position.remainingAfter,
       };
     }
-    if (paymentType === "credit" && creditApprovalStatus === "pending") {
-      if (body.creditApproved !== true) {
-        throw httpError(403, "Credit limit approval is required from a Manager or Owner/Admin.");
-      }
-      if (!(await hasPermission(req.auth, "washEntries", "approve"))) {
-        throw httpError(403, "You are not authorized to approve credit limit overrides.");
-      }
-    }
-    if (paymentType === "immediate" && !["cash","upi","bank"].includes(body.paymentMethod)) throw httpError(400, "Immediate payment requires a payment method.");
-    if (paymentType === "immediate" && ["bank","upi"].includes(body.paymentMethod) && !body.bankAccountId) {
-      throw httpError(400, "A bank account is required for bank or UPI payments.");
+    if (paymentType === "immediate" && !["cash","upi","bank","cheque"].includes(body.paymentMethod)) throw httpError(400, "Immediate payment requires a payment method.");
+    if (paymentType === "immediate" && ["bank","upi","cheque"].includes(body.paymentMethod) && !body.bankAccountId) {
+      throw httpError(400, "A bank account is required for bank, UPI, or cheque payments.");
     }
 
     const entryNumber = await nextEntryNumber();
@@ -350,10 +426,13 @@ export async function createWashEntry(req, res, next) {
       washTypeId: washType._id,
       washAreaId,
       areaTokenNumber,
+      cargoId: cargo?._id,
+      cargoName: cargoName || cargo?.name || "",
       employeeIds,
       driverName: body.driverName ?? vehicle.driverName,
       driverMobileNumber: body.driverMobileNumber ?? vehicle.driverMobileNumber,
       savedRate,
+      ...billing,
       rateModified: isOverride,
       rateModificationHistory: isOverride ? [{ amount: savedRate, modifiedBy: req.auth?._id, reason: body.rateModificationReason }] : [],
       paymentType,
@@ -361,7 +440,6 @@ export async function createWashEntry(req, res, next) {
       bankAccountId: body.bankAccountId,
       dueDate: paymentType === "credit" ? resolveDueDate(entryDate, customer) : null,
       creditApprovalStatus,
-      creditApprovedBy: body.creditApproved ? req.auth?._id : undefined,
       creditSnapshot,
       status: "booked",
       statusHistory: [{ status:"booked", changedBy:req.auth?._id, changedAt:new Date(), note:"Entry created" }],
@@ -374,11 +452,15 @@ export async function createWashEntry(req, res, next) {
     const debitCode = paymentType === "immediate"
       ? (body.paymentMethod === "cash" ? "1001" : "1201")
       : "1101";
-    const [debitAccount,creditAccount] = await Promise.all([
+    const [debitAccount,creditAccount,gstPayableAccount] = await Promise.all([
       Account.findOne({code:debitCode}),
-      Account.findOne({code:"4001"})
+      Account.findOne({code:"4001"}),
+      billing.gstAmount > 0 ? Account.findOne({code:"2101"}) : null,
     ]);
     if (!debitAccount || !creditAccount) throw httpError(500,"Required accounting accounts are unavailable.");
+    if (billing.gstAmount > 0 && !gstPayableAccount) {
+      throw httpError(500, "GST payable account is unavailable.");
+    }
     const voucherNumber = await nextSequentialCode(
       Journal,
       "voucherNumber",
@@ -390,8 +472,11 @@ export async function createWashEntry(req, res, next) {
       voucherType:"journal",
       date:item.entryDate,
       lines:[
-        {accountId:debitAccount._id,debit:savedRate,description:`Wash charge ${item.entryNumber}`},
-        {accountId:creditAccount._id,credit:savedRate,description:`Wash income ${item.entryNumber}`}
+        {accountId:debitAccount._id,debit:billing.totalAmount,description:`Wash bill ${item.entryNumber}`},
+        {accountId:creditAccount._id,credit:savedRate,description:`Wash income ${item.entryNumber}`},
+        ...(billing.gstAmount > 0
+          ? [{accountId:gstPayableAccount._id,credit:billing.gstAmount,description:`GST payable ${item.entryNumber}`}]
+          : []),
       ],
       narration:`Tanker wash ${item.entryNumber}`,
       referenceType:"WashEntry",
@@ -402,9 +487,9 @@ export async function createWashEntry(req, res, next) {
     if (paymentType === "immediate") {
       await CashBankTransaction.create({
         type:body.paymentMethod==="upi"?"upi_in":body.paymentMethod==="cash"?"cash_in":"bank_in",
-        amount:savedRate,
+        amount:billing.totalAmount,
         transactionDate:item.entryDate,
-        description:`Immediate wash receipt ${item.entryNumber}`,
+        description:`Immediate wash ${body.paymentMethod === "cheque" ? "cheque " : ""}receipt ${item.entryNumber}`,
         toAccountId:body.bankAccountId,
         referenceType:"WashEntry",
         referenceId:item._id,
@@ -418,9 +503,9 @@ export async function createWashEntry(req, res, next) {
 
 /**
  * Edits the operational details of a wash entry. Money and accounting are
- * deliberately NOT editable here: changing the rate or payment type after a
- * journal has been posted would silently desynchronise the books. Those need a
- * cancellation (which reverses the journal) and a fresh entry.
+ * deliberately NOT editable here: changing the rate, bill type or payment
+ * type after a journal has been posted would desynchronise the books. Those
+ * need a cancellation (which reverses the journal) and a fresh entry.
  */
 export async function updateWashEntry(req, res, next) {
   try {
@@ -433,14 +518,14 @@ export async function updateWashEntry(req, res, next) {
     if (item.status === "cancelled") throw httpError(409, "Cancelled wash entries cannot be edited.");
 
     const body = req.body ?? {};
-    const locked = ["savedRate", "paymentType", "paymentMethod", "bankAccountId", "customerId", "washTypeId"];
+    const locked = ["savedRate", "paymentType", "paymentMethod", "bankAccountId", "customerId", "washTypeId", "cargoId", "cargoName", "billingMode", "gstRate", "totalAmount"];
     const changedLockedField = locked.find(
       (field) => body[field] !== undefined && String(body[field]) !== String(item[field] ?? ""),
     );
     if (changedLockedField) {
       throw httpError(
         400,
-        "Charge, payment and customer details cannot be edited once the entry is posted. Cancel this entry and create a new one instead.",
+        "Charge, billing, cargo, payment and customer details cannot be edited once the entry is posted. Cancel this entry and create a new one instead.",
       );
     }
 
@@ -494,7 +579,7 @@ export async function updateWashEntry(req, res, next) {
     const populatedQuery = WashEntry.findById(item._id);
     if (req.auth?.employeeId) {
       populatedQuery
-        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName cargoName status statusHistory entryDate")
         .populate("customerId", "name")
         .populate("vehicleId", "vehicleNumber driverName")
         .populate("washTypeId", "name durationMinutes")
@@ -505,6 +590,67 @@ export async function updateWashEntry(req, res, next) {
     const populated = await populatedQuery.lean();
     res.json({ item: populated });
   } catch (error) { next(error); }
+}
+
+export async function updateWashEntryCertificateVerification(req, res, next) {
+  try {
+    if (!CERTIFICATE_VERIFIER_ROLES.has(req.auth?.role)) {
+      throw httpError(403, "Only Admin, Manager, or Washer accounts can verify cleaning certificates.");
+    }
+
+    const { answers, verify } = req.body ?? {};
+    validateCertificateVerification(answers, verify);
+
+    const item = await WashEntry.findOne({
+      _id: req.params.id,
+      ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+    });
+    if (!item) throw httpError(404, "Wash entry not found.");
+    if (item.status === "cancelled") {
+      throw httpError(400, "A cancelled wash entry cannot have a verified cleaning certificate.");
+    }
+    validateCertificateVerificationStatus(item.status, verify);
+
+    const previous = item.certificateVerification?.toObject?.() ?? item.certificateVerification ?? {};
+    const previousAnswers = Array.isArray(previous.answers) ? previous.answers : [];
+    const answersChanged =
+      previousAnswers.length !== answers.length ||
+      answers.some((answer, index) => answer !== previousAnswers[index]);
+    const verifiedAt = verify
+      ? new Date()
+      : answersChanged
+        ? undefined
+        : previous.verifiedAt;
+    const verifiedBy = verify
+      ? req.auth?._id
+      : answersChanged
+        ? undefined
+        : previous.verifiedBy;
+
+    item.certificateVerification = { answers, verifiedAt, verifiedBy };
+    await item.save();
+
+    await AuditLog.create({
+      userId: req.auth?._id,
+      action: "update",
+      entityType: "WashEntry",
+      entityId: item._id,
+      changes: {
+        certificateVerification: {
+          before: previous,
+          after: item.certificateVerification.toObject(),
+        },
+      },
+      ipAddress: req.ip,
+    });
+
+    const updatedItem = await WashEntry.findById(item._id)
+      .populate("certificateVerification.verifiedBy", "displayName")
+      .lean();
+    res.json({ item: updatedItem });
+  } catch (error) {
+    next(error);
+  }
 }
 
 export async function updateWashStatus(req, res, next) {
@@ -537,7 +683,7 @@ export async function updateWashStatus(req, res, next) {
     }
     if (status === "cancelled") {
       const allocated = await LedgerPayment.aggregate([
-        { $match: { "allocations.washEntryId": item._id } },
+        { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": item._id } },
         { $unwind: "$allocations" },
         { $match: { "allocations.washEntryId": item._id } },
         { $group: { _id: null, total: { $sum: "$allocations.amount" } } },
@@ -560,7 +706,7 @@ export async function updateWashStatus(req, res, next) {
         });
       }
       const transactions = await CashBankTransaction.find({ referenceType: "WashEntry", referenceId: item._id });
-      const reverseType = { cash_in: "cash_out", bank_in: "bank_out", upi_in: "bank_out" };
+      const reverseType = { cash_in: "cash_out", bank_in: "bank_out", upi_in: "upi_out" };
       for (const tx of transactions) {
         await CashBankTransaction.create({
           type: reverseType[tx.type] || "cash_out",
@@ -577,12 +723,16 @@ export async function updateWashStatus(req, res, next) {
       }
     }
     item.status = status;
+    if (status === "washing" && item.status !== "washing" && item.certificateVerification) {
+      item.certificateVerification.verifiedAt = undefined;
+      item.certificateVerification.verifiedBy = undefined;
+    }
     item.statusHistory.push({ status, changedBy:req.auth?._id, changedAt:new Date(), note:req.body?.note });
     await item.save();
     await AuditLog.create({ userId:req.auth?._id, action:"status_update", entityType:"WashEntry", entityId:item._id, changes:{status,note:req.body?.note}, ipAddress:req.ip });
     if (req.auth?.employeeId) {
       const operationalItem = await WashEntry.findById(item._id)
-        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName status entryDate")
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName cargoName status entryDate")
         .populate("customerId", "name")
         .populate("vehicleId", "vehicleNumber driverName")
         .populate("washTypeId", "name durationMinutes")
@@ -607,6 +757,7 @@ export async function deleteWashEntry(req, res, next) {
     if (!item) throw httpError(404, "Wash entry not found.");
 
     const linkedPayments = await LedgerPayment.find({
+      status: { $ne: "cancelled" },
       "allocations.washEntryId": item._id,
     });
     const paymentUpdates = linkedPayments.map((payment) => ({

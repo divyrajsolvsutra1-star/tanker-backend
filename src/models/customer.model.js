@@ -19,6 +19,7 @@ const customerSchema = new mongoose.Schema({
     maxlength: 15,
     validate: { validator: isValidGst, message: "GST number must be a valid 15-character GSTIN." },
   },
+  billingMode: { type: String, enum: ["gst", "non_gst"] },
   address: { type: String, trim: true, maxlength: 500 },
   openingBalance: { type: Number, default: 0 },
   creditLimit: { type: Number, default: 0, min: 0 },

@@ -8,6 +8,7 @@ export async function ensureDefaultAccounts() {
     { code: "1101", name: "Receivable", type: "asset" },
     { code: "1201", name: "Bank", type: "asset" },
     { code: "2001", name: "Accounts Payable", type: "liability" },
+    { code: "2101", name: "GST Payable", type: "liability" },
     { code: "3001", name: "Owner Equity", type: "equity" },
     { code: "4001", name: "Wash Income", type: "income" },
     { code: "5001", name: "Operating Expenses", type: "expense" },

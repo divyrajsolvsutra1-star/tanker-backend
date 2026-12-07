@@ -4,8 +4,22 @@ import {
   estimateWashQueueEtas,
   pickLeastBusyArea,
   planPaymentAdjustmentAfterWashEntryDelete,
+  validateCertificateVerificationStatus,
   washAreaLoadMinutes,
 } from "../src/controllers/wash.controller.js";
+
+test("certificate checklist starts with washing and verification requires completion", () => {
+  assert.doesNotThrow(() => validateCertificateVerificationStatus("washing", false));
+  assert.throws(
+    () => validateCertificateVerificationStatus("washing", true),
+    (error) => error.status === 409,
+  );
+  assert.doesNotThrow(() => validateCertificateVerificationStatus("completed", true));
+  assert.throws(
+    () => validateCertificateVerificationStatus("booked", false),
+    (error) => error.status === 409,
+  );
+});
 
 test("wash queue ETA uses queue order and each wash type duration", () => {
   const estimates = estimateWashQueueEtas(

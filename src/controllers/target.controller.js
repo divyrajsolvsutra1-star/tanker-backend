@@ -58,7 +58,7 @@ export async function getMonthlyTarget(req, res, next) {
     // Immediate washes are collected at the counter, so they count as collection.
     const immediateAgg = await WashEntry.aggregate([
       { $match: { entryDate: window, status: { $ne: "cancelled" }, paymentType: "immediate" } },
-      { $group: { _id: null, total: { $sum: "$savedRate" } } },
+      { $group: { _id: null, total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
     ]);
 
     const revenueAchieved = washAgg[0]?.total || 0;

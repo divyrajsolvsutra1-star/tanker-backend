@@ -39,7 +39,14 @@ async function postCustomerOpening(customer, amount, userId, isAdjustment = fals
 
 export async function createCustomer(req, res, next) {
   try {
-    const item = await Customer.create({ ...req.body, createdBy: req.auth?._id });
+    const customerData = { ...(req.body ?? {}) };
+    delete customerData.billingMode;
+    const gstNumber = String(customerData.gstNumber || "").trim().toUpperCase();
+    const item = await Customer.create({
+      ...customerData,
+      gstNumber,
+      createdBy: req.auth?._id,
+    });
     await AuditLog.create({
       userId: req.auth?._id,
       action: "create",
@@ -60,7 +67,13 @@ export async function updateCustomer(req, res, next) {
   try {
     const before = await Customer.findById(req.params.id).lean();
     if (!before) throw httpError(404, "Customer not found.");
-    const item = await Customer.findByIdAndUpdate(req.params.id, req.body, {
+    const customerData = { ...(req.body ?? {}) };
+    delete customerData.billingMode;
+    const gstNumber = String(customerData.gstNumber ?? before.gstNumber ?? "").trim().toUpperCase();
+    const item = await Customer.findByIdAndUpdate(req.params.id, {
+      ...customerData,
+      gstNumber,
+    }, {
       new: true,
       runValidators: true,
     });

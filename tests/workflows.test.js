@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert";
+import { WashEntry } from "../src/models/wash-entry.model.js";
 
 // Test suite for main business workflows
 
@@ -75,8 +76,9 @@ test("Module: Wash Entry Management", async (t) => {
   });
 
   await t.test("should validate payment methods", () => {
-    const methods = ["cash", "upi", "bank"];
-    assert.equal(methods.length, 3);
+    const methods = WashEntry.schema.path("paymentMethod").enumValues;
+    assert.deepEqual(methods, ["cash", "upi", "bank", "cheque"]);
+    assert.ok(methods.includes("cheque"));
   });
 
   await t.test("should validate rate modification tracking", () => {

@@ -221,8 +221,11 @@ function driverNameOf(entry) {
  */
 export async function shareWashEntryReceipt(req, res, next) {
   try {
-    const { pdfBase64, filename, caption, targets, extraNumbers } = req.body || {};
+    const { pdfBase64, filename, receiptFormat, caption, targets, extraNumbers } = req.body || {};
 
+    if (!["thermal", "a4", "certificate"].includes(receiptFormat)) {
+      throw badRequest("A valid receipt format is required.", "receiptFormat");
+    }
     const requested = Array.isArray(targets) && targets.length ? targets : ["company", "driver"];
     const wanted = new Set(requested.map((t) => String(t)));
 
@@ -263,6 +266,15 @@ export async function shareWashEntryReceipt(req, res, next) {
         (id) => String(id) === String(req.auth.employeeId),
       );
       if (!assigned) throw Object.assign(new Error("Wash entry not found."), { status: 404 });
+    }
+    if (
+      receiptFormat === "certificate" &&
+      (!entry.certificateVerification?.verifiedAt || entry.status === "cancelled")
+    ) {
+      throw Object.assign(
+        new Error("Verify the cleaning certificate before sharing it."),
+        { status: 409 },
+      );
     }
 
     const candidates = [];

@@ -10,8 +10,16 @@ import { Employee } from "../models/employee.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
-import { getCustomerOutstanding } from "../utils/customer-outstanding.js";
+import {
+  calculateCustomerCreditPosition,
+  getCustomerOutstanding,
+} from "../utils/customer-outstanding.js";
 import { hasPermission } from "../middleware/auth.js";
+import {
+  buildCustomerLedgerLines,
+  findDuplicatePaymentAllocationId,
+} from "../utils/customer-ledger.js";
+import { washEntryTotal } from "../utils/wash-billing.js";
 
 function httpError(status,message){ return Object.assign(new Error(message),{status}); }
 
@@ -30,7 +38,7 @@ async function numberedVoucher(prefix, Model, field = "voucherNumber") {
   return nextSequentialCode(Model, field, `${prefix}-${new Date().getFullYear()}`, 6);
 }
 
-async function postJournal({req,voucherType,lines,narration,referenceType,referenceId}) {
+async function postJournal({req,voucherType,lines,narration,referenceType,referenceId,date = new Date()}) {
   await ensureDefaultAccounts();
   const debit = lines.reduce((sum,line)=>sum+Number(line.debit||0),0);
   const credit = lines.reduce((sum,line)=>sum+Number(line.credit||0),0);
@@ -44,7 +52,7 @@ async function postJournal({req,voucherType,lines,narration,referenceType,refere
   const journal = await Journal.create({
     voucherNumber:await numberedVoucher(voucherType==="receipt"?"RCV":voucherType==="payment"?"PAY":voucherType==="contra"?"CON":"JV",Journal),
     voucherType,
-    date:new Date(),
+    date,
     lines:populated,
     narration,
     referenceType,
@@ -62,13 +70,20 @@ export async function createCustomerPayment(req,res,next) {
     if (!body.customerId || !Number(body.amount) || Number(body.amount)<=0) throw httpError(400,"Customer and positive payment amount are required.");
     if (!["cash","upi","bank"].includes(body.paymentMethod)) throw httpError(400,"Valid payment method is required.");
     if (["bank","upi"].includes(body.paymentMethod)&&!body.bankAccountId) throw httpError(400,"Bank account is required.");
+    const paymentDate = body.paymentDate ? new Date(body.paymentDate) : new Date();
+    if (Number.isNaN(paymentDate.getTime())) throw httpError(400, "Payment date is invalid.");
     if (body.idempotencyKey) {
       const existing=await LedgerPayment.findOne({idempotencyKey:body.idempotencyKey});
+      if(existing?.status === "cancelled") throw httpError(409,"This payment was cancelled; submit it as a new payment.");
       if(existing){ return res.json({item:existing}); }
     }
     const customer=await Customer.findById(body.customerId);
     if(!customer||customer.status==="inactive") throw httpError(404,"Active customer not found.");
-    const allocations=body.allocations||[];
+    const allocations=body.allocations ?? [];
+    if (!Array.isArray(allocations)) throw httpError(400,"Payment allocations must be a list.");
+    if (findDuplicatePaymentAllocationId(allocations)) {
+      throw httpError(400,"Allocate to each wash entry only once per payment.");
+    }
     let allocated=0;
     for(const allocation of allocations){
       const entry=await WashEntry.findOne({_id:allocation.washEntryId,customerId:customer._id});
@@ -76,8 +91,8 @@ export async function createCustomerPayment(req,res,next) {
       const amount=Number(allocation.amount||0);
       if(amount<=0) throw httpError(400,"Allocation amounts must be positive.");
       allocated+=amount;
-      const paymentHistory=await LedgerPayment.aggregate([{$match:{customerId:customer._id,"allocations.washEntryId":entry._id}},{$unwind:"$allocations"},{$match:{"allocations.washEntryId":entry._id}},{$group:{_id:null,total:{$sum:"$allocations.amount"}}}]);
-      if(amount>(entry.savedRate-(paymentHistory[0]?.total||0))) throw httpError(400,"Allocation exceeds the outstanding wash amount.");
+      const paymentHistory=await LedgerPayment.aggregate([{$match:{customerId:customer._id,status:{$ne:"cancelled"},"allocations.washEntryId":entry._id}},{$unwind:"$allocations"},{$match:{"allocations.washEntryId":entry._id}},{$group:{_id:null,total:{$sum:"$allocations.amount"}}}]);
+      if(amount>(washEntryTotal(entry)-(paymentHistory[0]?.total||0))) throw httpError(400,"Allocation exceeds the outstanding wash amount.");
     }
     if(allocated>Number(body.amount)) throw httpError(400,"Allocated amount cannot exceed payment amount.");
     const unallocatedAmount=Number(body.amount)-allocated;
@@ -90,12 +105,12 @@ export async function createCustomerPayment(req,res,next) {
       bankAccountId:body.bankAccountId,
       allocations,
       unallocatedAmount,
-      paymentDate:body.paymentDate?new Date(body.paymentDate):new Date(),
+      paymentDate,
       idempotencyKey:body.idempotencyKey,
       createdBy:req.auth?._id
     });
     const cashCode=body.paymentMethod==="cash"?"1001":"1201";
-    await postJournal({req,voucherType:"receipt",lines:[{accountCode:cashCode,debit:Number(body.amount)},{accountCode:"1101",credit:Number(body.amount)}],narration:`Customer payment ${payment.receiptNumber}`,referenceType:"LedgerPayment",referenceId:payment._id});
+    await postJournal({req,voucherType:"receipt",lines:[{accountCode:cashCode,debit:Number(body.amount)},{accountCode:"1101",credit:Number(body.amount)}],narration:`Customer payment ${payment.receiptNumber}`,referenceType:"LedgerPayment",referenceId:payment._id,date:paymentDate});
     await CashBankTransaction.create({type:body.paymentMethod==="upi"?"upi_in":body.paymentMethod==="cash"?"cash_in":"bank_in",amount:Number(body.amount),transactionDate:payment.paymentDate,description:`Customer receipt ${payment.receiptNumber}`,toAccountId:body.bankAccountId,referenceType:"LedgerPayment",referenceId:payment._id,createdBy:req.auth?._id});
     await AuditLog.create({userId:req.auth?._id,action:"create",entityType:"LedgerPayment",entityId:payment._id,changes:payment.toObject(),ipAddress:req.ip});
     res.status(201).json({item:payment});
@@ -107,10 +122,94 @@ export async function listCustomerPayments(req,res,next) {
     const filter={};
     if(req.query.customerId) filter.customerId=req.query.customerId;
     if(req.query.paymentMethod) filter.paymentMethod=req.query.paymentMethod;
-    if(req.query.from||req.query.to){filter.paymentDate={};if(req.query.from)filter.paymentDate.$gte=new Date(req.query.from);if(req.query.to)filter.paymentDate.$lte=new Date(req.query.to);}
+    if(req.query.from||req.query.to){
+      filter.paymentDate={};
+      if(req.query.from){
+        const from=new Date(`${req.query.from}T00:00:00.000Z`);
+        if(Number.isNaN(from.getTime())) throw httpError(400,"Payment start date is invalid.");
+        filter.paymentDate.$gte=from;
+      }
+      if(req.query.to){
+        const to=new Date(`${req.query.to}T23:59:59.999Z`);
+        if(Number.isNaN(to.getTime())) throw httpError(400,"Payment end date is invalid.");
+        filter.paymentDate.$lte=to;
+      }
+    }
     const items=await LedgerPayment.find(filter).populate("customerId allocations.washEntryId").sort({paymentDate:-1}).lean();
     res.json({items});
   } catch(error){next(error);}
+}
+
+export async function cancelCustomerPayment(req,res,next) {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw httpError(400,"Payment ID is invalid.");
+    const payment = await LedgerPayment.findById(req.params.id);
+    if (!payment) throw httpError(404,"Payment not found.");
+    if (payment.status === "cancelled") throw httpError(409,"This payment has already been cancelled.");
+
+    const [journal, transaction] = await Promise.all([
+      Journal.findOne({ referenceType:"LedgerPayment", referenceId:payment._id, status:"posted" }),
+      CashBankTransaction.findOne({ referenceType:"LedgerPayment", referenceId:payment._id, reversalOf:{ $exists:false } }),
+    ]);
+    if (!journal || !transaction) {
+      throw httpError(409,"This payment is missing its accounting or cash/bank record and cannot be safely cancelled.");
+    }
+
+    const reversalType = {
+      cash_in:"cash_out",
+      bank_in:"bank_out",
+      upi_in:"upi_out",
+    }[transaction.type];
+    if (!reversalType) throw httpError(409,"This payment has an unsupported cash/bank transaction type.");
+
+    let reversal = await Journal.findOne({ reversalOf:journal._id });
+    if (!reversal) {
+      reversal = await Journal.create({
+        voucherNumber:await numberedVoucher("ADJ",Journal),
+        voucherType:"adjustment",
+        date:new Date(),
+        lines:journal.lines.map((line)=>({
+          accountId:line.accountId,
+          debit:line.credit,
+          credit:line.debit,
+          description:`Reversal: ${line.description || ""}`.trim(),
+        })),
+        narration:`Cancellation of customer payment ${payment.receiptNumber}`,
+        referenceType:"LedgerPayment",
+        referenceId:payment._id,
+        reversalOf:journal._id,
+        status:"posted",
+        createdBy:req.auth?._id,
+      });
+    }
+
+    const existingCashReversal = await CashBankTransaction.findOne({ reversalOf:transaction._id });
+    if (!existingCashReversal) {
+      await CashBankTransaction.create({
+        type:reversalType,
+        amount:transaction.amount,
+        transactionDate:new Date(),
+        description:`Cancellation of customer receipt ${payment.receiptNumber}`,
+        fromAccountId:transaction.toAccountId,
+        referenceType:"LedgerPayment",
+        referenceId:payment._id,
+        reversalOf:transaction._id,
+        createdBy:req.auth?._id,
+      });
+    }
+
+    payment.status = "cancelled";
+    await payment.save();
+    await AuditLog.create({
+      userId:req.auth?._id,
+      action:"delete",
+      entityType:"LedgerPayment",
+      entityId:payment._id,
+      changes:{ receiptNumber:payment.receiptNumber, amount:payment.amount, reversalVoucher:reversal.voucherNumber },
+      ipAddress:req.ip,
+    });
+    res.status(204).end();
+  } catch(error) { next(error); }
 }
 
 /** Lightweight credit position for a customer, used live in the wash form. */
@@ -123,13 +222,15 @@ export async function getCustomerCreditStatus(req,res,next) {
     if (!customer) throw httpError(404, "Customer not found.");
     const outstanding = await getCustomerOutstanding(customer._id, customer.openingBalance);
     const limit = Number(customer.creditLimit) || 0;
+    const position = calculateCustomerCreditPosition(limit, outstanding);
     res.json({
       customerId: customer._id,
       creditLimit: limit,
       creditPeriod: customer.creditPeriod || 0,
       paymentTerms: customer.paymentTerms,
       outstanding,
-      remaining: limit > 0 ? limit - outstanding : null,
+      creditUsed: position.used,
+      remaining: position.remaining,
     });
   } catch (error) { next(error); }
 }
@@ -141,37 +242,35 @@ export async function getCustomerLedger(req,res,next) {
     const [creditEntries,immediateEntries,payments] = await Promise.all([
       WashEntry.find({customerId:customer._id,paymentType:"credit",status:{$ne:"cancelled"}}).sort({entryDate:1}).lean(),
       WashEntry.find({customerId:customer._id,paymentType:"immediate",status:{$ne:"cancelled"}}).sort({entryDate:1}).lean(),
-      LedgerPayment.find({customerId:customer._id}).sort({paymentDate:1}).lean()
+      LedgerPayment.find({customerId:customer._id})
+        .populate("bankAccountId","bankName accountName")
+        .sort({paymentDate:1})
+        .lean()
     ]);
     const allocated=new Map();
-    payments.forEach((payment)=>payment.allocations?.forEach((a)=>allocated.set(String(a.washEntryId), (allocated.get(String(a.washEntryId))||0)+a.amount)));
+    payments
+      .filter((payment)=>payment.status!=="cancelled")
+      .forEach((payment)=>payment.allocations?.forEach((a)=>allocated.set(String(a.washEntryId), (allocated.get(String(a.washEntryId))||0)+a.amount)));
     const today=new Date();
     const pendingEntries=creditEntries.map((entry)=>{
-      const outstanding=entry.savedRate-(allocated.get(String(entry._id))||0);
+      const outstanding=washEntryTotal(entry)-(allocated.get(String(entry._id))||0);
       return {...entry,outstanding,overdue:Boolean(entry.dueDate&&outstanding>0&&new Date(entry.dueDate)<today)};
     });
 
-    const events=[
-      ...creditEntries.map((entry)=>({date:entry.entryDate,type:"Wash Charge",reference:entry.entryNumber,debit:entry.savedRate,credit:0})),
-      ...payments.map((payment)=>({date:payment.paymentDate,type:"Payment",reference:payment.receiptNumber,debit:0,credit:payment.amount})),
-      ...immediateEntries.map((entry)=>({date:entry.entryDate,type:"Immediate Wash (Paid at Counter)",reference:entry.entryNumber,debit:0,credit:entry.savedRate,balanceChange:0})),
-    ].sort((a,b)=>new Date(a.date)-new Date(b.date));
-
-    let balance=customer.openingBalance||0;
-    const lines=[{date:customer.createdAt,type:"Opening Balance",reference:"Opening",debit:customer.openingBalance||0,credit:0,balance}];
-    events.forEach((event)=>{
-      const {balanceChange,...line}=event;
-      balance+=balanceChange ?? (event.debit-event.credit);
-      lines.push({...line,balance});
+    const { lines, balance } = buildCustomerLedgerLines({
+      openingBalance:customer.openingBalance,
+      openingDate:customer.createdAt,
+      creditEntries,
+      immediateEntries,
+      payments,
     });
-    const advance=payments.reduce((sum,p)=>sum+(p.unallocatedAmount||0),0);
     const pending=pendingEntries.filter((e)=>e.outstanding>0);
     res.json({
       customer,
       lines,
       pendingEntries:pending,
       overdueEntries:pending.filter((e)=>e.overdue),
-      advance,
+      advance: Math.max(0, -balance),
       outstanding:balance,
       creditLimit:customer.creditLimit,
       creditPeriod:customer.creditPeriod,
@@ -219,6 +318,7 @@ export async function listSalaryTransactions(req,res,next){
         paid:items.filter((t)=>t.type==="salary").reduce((sum,t)=>sum+t.amount,0),
         cash:items.filter((t)=>t.paymentMethod==="cash").reduce((sum,t)=>sum+t.amount,0),
         bank:items.filter((t)=>t.paymentMethod==="bank").reduce((sum,t)=>sum+t.amount,0),
+        upi:items.filter((t)=>t.paymentMethod==="upi").reduce((sum,t)=>sum+t.amount,0),
       },
     });
   }catch(error){next(error);}
@@ -264,9 +364,9 @@ export async function createSalaryTransaction(req,res,next){
   try{
     await ensureDefaultAccounts();
     const body=req.body||{};
-    if(!body.employeeId||!body.month||!Number(body.amount)||!["advance","salary"].includes(body.type)||!["cash","bank"].includes(body.paymentMethod))throw httpError(400,"Valid employee, month, type, amount and payment method are required.");
-    if(body.paymentMethod==="bank"&&!body.bankAccountId) throw httpError(400,"Bank account is required.");
-    if(body.paymentMethod==="bank"&&!(await hasPermission(req.auth,"cashBank","create"))) throw httpError(403,"Cash & Bank create permission is required for bank salary payments.");
+    if(!body.employeeId||!body.month||!Number(body.amount)||!["advance","salary"].includes(body.type)||!["cash","upi","bank"].includes(body.paymentMethod))throw httpError(400,"Valid employee, month, type, amount and payment method are required.");
+    if(body.paymentMethod!=="cash"&&!body.bankAccountId) throw httpError(400,"Bank account is required for bank or UPI payments.");
+    if(body.paymentMethod!=="cash"&&!(await hasPermission(req.auth,"cashBank","create"))) throw httpError(403,"Cash & Bank create permission is required for bank or UPI salary payments.");
     const employeeId = resolveSalaryEmployeeId(req.auth, body.employeeId);
     const employee=await Employee.findById(employeeId);
     if(!employee)throw httpError(404,"Employee not found.");
@@ -282,7 +382,7 @@ export async function createSalaryTransaction(req,res,next){
       {accountCode:body.type==="advance"?"6101":"5101",debit:Number(body.amount)},
       {accountCode:body.paymentMethod==="cash"?"1001":"1201",credit:Number(body.amount)}
     ],narration:`${body.type==="advance"?"Salary advance":"Salary payment"} for ${employee.name}`,referenceType:"SalaryTransaction",referenceId:item._id});
-    await CashBankTransaction.create({type:body.paymentMethod==="cash"?"cash_out":"bank_out",amount:Number(body.amount),transactionDate:body.paymentDate?new Date(body.paymentDate):new Date(),description:`${body.type} - ${employee.name}`,fromAccountId:body.paymentMethod==="bank"?body.bankAccountId:undefined,referenceType:"SalaryTransaction",referenceId:item._id,createdBy:req.auth?._id});
+    await CashBankTransaction.create({type:body.paymentMethod==="cash"?"cash_out":body.paymentMethod==="upi"?"upi_out":"bank_out",amount:Number(body.amount),transactionDate:body.paymentDate?new Date(body.paymentDate):new Date(),description:`${body.type} - ${employee.name}`,fromAccountId:body.paymentMethod==="cash"?undefined:body.bankAccountId,referenceType:"SalaryTransaction",referenceId:item._id,createdBy:req.auth?._id});
     res.status(201).json({item});
   }catch(error){next(error);}
 }

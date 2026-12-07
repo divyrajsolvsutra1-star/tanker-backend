@@ -37,6 +37,19 @@ export async function listExpenses(req, res, next) {
     const filter = { ...ownershipFilter(req.viewScope, req.auth) };
     if (req.query.category) filter.category = req.query.category;
     if (req.query.status) filter.status = req.query.status;
+    if (req.query.from || req.query.to) {
+      filter.expenseDate = {};
+      if (req.query.from) {
+        const from = new Date(`${req.query.from}T00:00:00.000Z`);
+        if (Number.isNaN(from.getTime())) throw httpError(400, "Expense start date is invalid.");
+        filter.expenseDate.$gte = from;
+      }
+      if (req.query.to) {
+        const to = new Date(`${req.query.to}T23:59:59.999Z`);
+        if (Number.isNaN(to.getTime())) throw httpError(400, "Expense end date is invalid.");
+        filter.expenseDate.$lte = to;
+      }
+    }
     if (req.query.search) {
       const escaped = String(req.query.search).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       filter.$or = [{ category: { $regex: escaped, $options: "i" } }, { description: { $regex: escaped, $options: "i" } }];
@@ -82,7 +95,7 @@ export async function createExpense(req, res, next) {
     const narration = `${expense.category} expense`;
     await postExpenseJournal({ req, expense, narration });
     await CashBankTransaction.create({
-      type: expense.paymentMode === "cash" ? "cash_out" : "bank_out",
+      type: expense.paymentMode === "cash" ? "cash_out" : expense.paymentMode === "upi" ? "upi_out" : "bank_out",
       amount: expense.amount,
       transactionDate: expense.expenseDate,
       description: narration,

@@ -6,7 +6,7 @@ const salaryTransactionSchema = new mongoose.Schema({
   amount: { type: Number, required: true, min: 0 },
   month: { type: String, required: true },
   paymentDate: { type: Date, default: Date.now },
-  paymentMethod: { type: String, enum: ["cash","bank"], required: true },
+  paymentMethod: { type: String, enum: ["cash","upi","bank"], required: true },
   bankAccountId: { type: mongoose.Schema.Types.ObjectId, ref: "BankAccount" },
   note: { type: String, trim: true, maxlength: 500 },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }
