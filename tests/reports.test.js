@@ -89,6 +89,7 @@ test("customer report shows current all-time due while turnover and paid remain 
   );
 
   assert.deepEqual(rows[0], {
+    customerId: "customer-1",
     customerName: "Wash Larva",
     count: 1,
     turnover: 295,

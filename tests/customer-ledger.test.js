@@ -99,6 +99,35 @@ test("payment ledger rows identify cash, UPI and the receiving bank account", ()
   ]);
 });
 
+test("ledger wash and payment rows identify vehicles and allocated bills", () => {
+  const result = buildCustomerLedgerLines({
+    creditEntries: [{
+      _id: "wash-1",
+      entryDate: new Date("2026-04-12T08:00:00.000Z"),
+      entryNumber: "TW-1",
+      totalAmount: 500,
+      vehicleId: { vehicleNumber: "GJ01AB1234" },
+      washTypeId: { name: "Full Wash" },
+    }],
+    payments: [{
+      _id: "payment-1",
+      paymentDate: new Date("2026-04-12T09:00:00.000Z"),
+      receiptNumber: "RCT-1",
+      amount: 200,
+      paymentMethod: "cash",
+      allocations: [{ washEntryId: "wash-1", amount: 200 }],
+    }],
+  });
+
+  assert.equal(result.lines[1].vehicleNumber, "GJ01AB1234");
+  assert.equal(result.lines[1].washTypeName, "Full Wash");
+  assert.deepEqual(result.lines[2].allocationDetails, [{
+    entryNumber: "TW-1",
+    vehicleNumber: "GJ01AB1234",
+    amount: 200,
+  }]);
+});
+
 test("cancelled payments remain in the statement with a dated debit reversal", () => {
   const result = buildCustomerLedgerLines({
     creditEntries: [{
