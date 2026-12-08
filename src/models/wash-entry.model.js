@@ -63,7 +63,9 @@ const washEntrySchema = new mongoose.Schema({
   creditSnapshot: {
     limit: { type: Number },
     outstandingAfter: { type: Number },
+    usedAfter: { type: Number },
     remainingAfter: { type: Number },
+    usageTracked: { type: Boolean, default: false },
   },
   entryDate: { type: Date, default: Date.now },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: "User" }

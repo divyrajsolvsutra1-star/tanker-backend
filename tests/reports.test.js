@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  buildCustomerWiseRows,
   buildGeneralLedgerStatement,
   calculateProfitAndLoss,
 } from "../src/controllers/reports.controller.js";
+import { buildCollectionReportLines } from "../src/controllers/reports-extra.controller.js";
 
 test("profit and loss uses period debits and credits, not account opening balances", () => {
   const report = calculateProfitAndLoss({
@@ -69,4 +71,54 @@ test("general ledger date ranges bring forward earlier debit and credit activity
     ["JV-2", 0, 10, 70],
   ]);
   assert.equal(result.closingBalance, 70);
+});
+
+test("customer report shows current all-time due while turnover and paid remain period-scoped", () => {
+  const rows = buildCustomerWiseRows(
+    [{ _id: "customer-1", name: "Wash Larva", openingBalance: 100 }],
+    [{ customerId: "customer-1", savedRate: 250, totalAmount: 295 }],
+    [{ customerId: "customer-1", amount: 50 }],
+    [
+      { customerId: "customer-1", savedRate: 200, totalAmount: 236 },
+      { customerId: "customer-1", savedRate: 300, totalAmount: 354 },
+    ],
+    [
+      { customerId: "customer-1", amount: 100 },
+      { customerId: "customer-1", amount: 50 },
+    ],
+  );
+
+  assert.deepEqual(rows[0], {
+    customerName: "Wash Larva",
+    count: 1,
+    turnover: 295,
+    paid: 50,
+    outstanding: 540,
+  });
+});
+
+test("collection report totals include immediate counter washes and customer receipts", () => {
+  const lines = buildCollectionReportLines(
+    [{
+      paymentDate: new Date("2026-04-15T12:00:00.000Z"),
+      receiptNumber: "RCV-1",
+      customerId: { name: "Wash Larva" },
+      paymentMethod: "cash",
+      amount: 100,
+      allocations: [{ amount: 75 }],
+      unallocatedAmount: 25,
+    }],
+    [{
+      entryDate: new Date("2026-04-15T11:00:00.000Z"),
+      entryNumber: "WASH-1",
+      customerId: { name: "Counter Customer" },
+      paymentMethod: "upi",
+      savedRate: 200,
+      totalAmount: 236,
+    }],
+  );
+
+  assert.equal(lines.length, 2);
+  assert.equal(lines.reduce((sum, line) => sum + line.amount, 0), 336);
+  assert.equal(lines[1].source, "Counter wash payment");
 });

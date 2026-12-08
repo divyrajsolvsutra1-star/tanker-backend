@@ -1,5 +1,11 @@
 import { washEntryTotal } from "./wash-billing.js";
 
+function relationLabel(relation, field) {
+  return relation && typeof relation === "object"
+    ? String(relation[field] || "")
+    : "";
+}
+
 export function findDuplicatePaymentAllocationId(allocations) {
   const seen = new Set();
   for (const allocation of allocations) {
@@ -17,6 +23,9 @@ export function buildCustomerLedgerLines({
   immediateEntries = [],
   payments = [],
 }) {
+  const creditEntriesById = new Map(
+    creditEntries.filter((entry) => entry._id).map((entry) => [String(entry._id), entry]),
+  );
   const events = [
     ...creditEntries.map((entry) => ({
       date: entry.entryDate,
@@ -24,6 +33,8 @@ export function buildCustomerLedgerLines({
       reference: entry.entryNumber,
       debit: washEntryTotal(entry),
       credit: 0,
+      vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
+      washTypeName: relationLabel(entry.washTypeId, "name"),
       ...(entry._id ? { washEntryId: String(entry._id) } : {}),
     })),
     ...payments.flatMap((payment) => {
@@ -47,6 +58,16 @@ export function buildCustomerLedgerLines({
         reference: payment.receiptNumber,
         debit: 0,
         credit: Number(payment.amount) || 0,
+        allocationDetails: payment.status === "cancelled"
+          ? []
+          : (payment.allocations || []).map((allocation) => {
+            const entry = creditEntriesById.get(String(allocation.washEntryId));
+            return {
+              entryNumber: entry?.entryNumber || "",
+              vehicleNumber: relationLabel(entry?.vehicleId, "vehicleNumber"),
+              amount: Number(allocation.amount) || 0,
+            };
+          }),
       };
       if (payment.status !== "cancelled") {
         return [{ ...paymentEvent, paymentId: String(payment._id) }];
@@ -69,6 +90,8 @@ export function buildCustomerLedgerLines({
       debit: 0,
       credit: 0,
       settled: washEntryTotal(entry),
+      vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
+      washTypeName: relationLabel(entry.washTypeId, "name"),
       ...(entry._id ? { washEntryId: String(entry._id) } : {}),
     })),
   ];

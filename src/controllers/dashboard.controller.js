@@ -301,14 +301,17 @@ export async function getDashboard(req, res, next) {
     }));
 
     const creditCustomerIds = customers.filter((c) => Number(c.creditLimit) > 0).map((c) => c._id);
-    const [creditEntryTotals, paymentTotals, overdueEntries] = await Promise.all([
+    const [creditUsageTotals, overdueEntries] = await Promise.all([
       WashEntry.aggregate([
-        { $match: { customerId: { $in: customers.map((c) => c._id) }, paymentType: "credit", status: { $ne: "cancelled" } } },
+        {
+          $match: {
+            customerId: { $in: customers.map((c) => c._id) },
+            paymentType: "credit",
+            status: { $ne: "cancelled" },
+            "creditSnapshot.usageTracked": true,
+          },
+        },
         { $group: { _id: "$customerId", total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
-      ]),
-      LedgerPayment.aggregate([
-        { $match: { status: { $ne: "cancelled" }, customerId: { $in: customers.map((c) => c._id) } } },
-        { $group: { _id: "$customerId", total: { $sum: "$amount" } } },
       ]),
       WashEntry.find({
         paymentType: "credit",
@@ -327,16 +330,15 @@ export async function getDashboard(req, res, next) {
     const unpaidOverdueEntries = overdueEntries.filter(
       (entry) => washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0) > 0.001,
     );
-    const creditByCustomer = Object.fromEntries(creditEntryTotals.map((r) => [String(r._id), r.total]));
-    const paidByCustomer = Object.fromEntries(paymentTotals.map((r) => [String(r._id), r.total]));
+    const creditUsedByCustomer = Object.fromEntries(creditUsageTotals.map((r) => [String(r._id), r.total]));
     const alerts = [];
     for (const customer of customers) {
       if (!creditCustomerIds.some((id) => String(id) === String(customer._id))) continue;
-      const outstanding = Number(customer.openingBalance || 0) + (creditByCustomer[String(customer._id)] || 0) - (paidByCustomer[String(customer._id)] || 0);
-      if (outstanding > Number(customer.creditLimit)) {
-        alerts.push({ type: "credit_exceeded", customerId: customer._id, customerName: customer.name, message: `${customer.name} has exceeded its credit limit (₹${outstanding.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
-      } else if (outstanding >= Number(customer.creditLimit) * 0.8) {
-        alerts.push({ type: "credit_approaching", customerId: customer._id, customerName: customer.name, message: `${customer.name} is approaching its credit limit (₹${outstanding.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
+      const creditUsed = creditUsedByCustomer[String(customer._id)] || 0;
+      if (creditUsed > Number(customer.creditLimit)) {
+        alerts.push({ type: "credit_exceeded", customerId: customer._id, customerName: customer.name, message: `${customer.name} has exceeded its credit limit usage (₹${creditUsed.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
+      } else if (creditUsed >= Number(customer.creditLimit) * 0.8) {
+        alerts.push({ type: "credit_approaching", customerId: customer._id, customerName: customer.name, message: `${customer.name} has used ₹${creditUsed.toLocaleString("en-IN")} of its ₹${Number(customer.creditLimit).toLocaleString("en-IN")} credit limit.` });
       }
     }
     const overdueByCustomer = new Map();

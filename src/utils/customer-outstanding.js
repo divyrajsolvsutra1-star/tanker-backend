@@ -2,22 +2,42 @@ import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { washEntryTotal } from "./wash-billing.js";
 
-export function calculateCustomerCreditPosition(creditLimit, outstanding, additionalCharge = 0) {
+export function calculateCustomerCreditPosition(creditLimit, creditUsed, additionalCharge = 0) {
   const limit = Number(creditLimit) || 0;
-  const balance = Number(outstanding) || 0;
-  const projectedBalance = balance + (Number(additionalCharge) || 0);
-  const used = Math.max(0, balance);
-  const usedAfter = Math.max(0, projectedBalance);
+  const used = Math.max(0, Number(creditUsed) || 0);
+  const charge = Math.max(0, Number(additionalCharge) || 0);
+  const usedAfter = used + charge;
   return {
     creditLimit: limit,
-    outstanding: balance,
     used,
     remaining: limit > 0 ? Math.max(0, limit - used) : null,
-    projectedBalance,
+    projectedUsed: usedAfter,
     usedAfter,
     remainingAfter: limit > 0 ? Math.max(0, limit - usedAfter) : null,
-    exceedsLimit: limit <= 0 || projectedBalance > limit,
+    exceedsLimit: limit <= 0 || usedAfter > limit,
   };
+}
+
+export function calculateTrackedCreditUsage(entries) {
+  return entries
+    .filter((entry) => entry.status !== "cancelled" && entry.creditSnapshot?.usageTracked === true)
+    .reduce((sum, entry) => sum + washEntryTotal(entry), 0);
+}
+
+/**
+ * New credit washes consume the configured limit independently of prior
+ * receivables. Customer payments do not replenish this usage automatically.
+ */
+export async function getCustomerCreditUsed(customerId) {
+  const entries = await WashEntry.find({
+    customerId,
+    paymentType: "credit",
+    status: { $ne: "cancelled" },
+    "creditSnapshot.usageTracked": true,
+  })
+    .select("savedRate totalAmount status creditSnapshot.usageTracked")
+    .lean();
+  return calculateTrackedCreditUsage(entries);
 }
 
 /**

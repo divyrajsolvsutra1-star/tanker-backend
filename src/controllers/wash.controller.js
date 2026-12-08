@@ -16,6 +16,7 @@ import { nextSequentialCode } from "../utils/sequence.js";
 import { hasPermission, ownershipFilter } from "../middleware/auth.js";
 import {
   calculateCustomerCreditPosition,
+  getCustomerCreditUsed,
   getCustomerOutstanding,
 } from "../utils/customer-outstanding.js";
 import { calculateWashBilling, resolveWashEntryBillingMode } from "../utils/wash-billing.js";
@@ -383,10 +384,13 @@ export async function createWashEntry(req, res, next) {
     let creditApprovalStatus = "not_required";
     let creditSnapshot;
     if (paymentType === "credit") {
-      const outstandingBefore = await getCustomerOutstanding(customer._id, customer.openingBalance);
+      const [outstandingBefore, creditUsedBefore] = await Promise.all([
+        getCustomerOutstanding(customer._id, customer.openingBalance),
+        getCustomerCreditUsed(customer._id),
+      ]);
       const position = calculateCustomerCreditPosition(
         customer.creditLimit,
-        outstandingBefore,
+        creditUsedBefore,
         billing.totalAmount,
       );
       if (position.creditLimit <= 0) {
@@ -403,8 +407,10 @@ export async function createWashEntry(req, res, next) {
       }
       creditSnapshot = {
         limit: position.creditLimit,
-        outstandingAfter: position.projectedBalance,
+        outstandingAfter: outstandingBefore + billing.totalAmount,
+        usedAfter: position.usedAfter,
         remainingAfter: position.remainingAfter,
+        usageTracked: true,
       };
     }
     if (paymentType === "immediate" && !["cash","upi","bank","cheque"].includes(body.paymentMethod)) throw httpError(400, "Immediate payment requires a payment method.");

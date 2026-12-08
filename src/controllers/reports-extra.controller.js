@@ -312,19 +312,9 @@ export async function getOverdueReport(req, res, next) {
 }
 
 /** Collections grouped by payment method (cash / UPI / bank). */
-export async function getCollectionReport(req, res, next) {
-  try {
-    const { fromDate, toDate, filter } = dateRange(req, "paymentDate");
-    filter.status = { $ne: "cancelled" };
-    if (req.query.paymentMethod) filter.paymentMethod = req.query.paymentMethod;
-
-    const payments = await LedgerPayment.find(filter)
-      .populate("customerId", "name")
-      .populate("bankAccountId", "bankName accountName")
-      .sort({ paymentDate: -1 })
-      .lean();
-
-    const lines = payments.map((payment) => ({
+export function buildCollectionReportLines(payments, counterWashes) {
+  return [
+    ...payments.map((payment) => ({
       date: payment.paymentDate,
       receiptNumber: payment.receiptNumber,
       customerName: payment.customerId?.name || "-",
@@ -333,12 +323,56 @@ export async function getCollectionReport(req, res, next) {
         ? `${payment.bankAccountId.bankName} - ${payment.bankAccountId.accountName}`
         : "-",
       amount: payment.amount,
-      allocated: (payment.allocations || []).reduce((sum, a) => sum + a.amount, 0),
+      allocated: (payment.allocations || []).reduce((sum, allocation) => sum + allocation.amount, 0),
       unallocated: payment.unallocatedAmount || 0,
-    }));
+      source: "Customer payment",
+    })),
+    ...counterWashes.map((entry) => ({
+      date: entry.entryDate,
+      receiptNumber: entry.entryNumber,
+      customerName: entry.customerId?.name || "-",
+      paymentMethod: entry.paymentMethod,
+      bankAccount: entry.bankAccountId
+        ? `${entry.bankAccountId.bankName} - ${entry.bankAccountId.accountName}`
+        : "-",
+      amount: washEntryTotal(entry),
+      allocated: 0,
+      unallocated: 0,
+      source: "Counter wash payment",
+    })),
+  ].sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+}
+
+export async function getCollectionReport(req, res, next) {
+  try {
+    const { fromDate, toDate, filter } = dateRange(req, "paymentDate");
+    filter.status = { $ne: "cancelled" };
+    if (req.query.paymentMethod) filter.paymentMethod = req.query.paymentMethod;
+
+    const washFilter = {
+      paymentType: "immediate",
+      status: { $ne: "cancelled" },
+      ...((fromDate || toDate) && {
+        entryDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
+      }),
+    };
+    if (req.query.paymentMethod) washFilter.paymentMethod = req.query.paymentMethod;
+
+    const [payments, counterWashes] = await Promise.all([
+      LedgerPayment.find(filter)
+        .populate("customerId", "name")
+        .populate("bankAccountId", "bankName accountName")
+        .lean(),
+      WashEntry.find(washFilter)
+        .populate("customerId", "name")
+        .populate("bankAccountId", "bankName accountName")
+        .lean(),
+    ]);
+
+    const lines = buildCollectionReportLines(payments, counterWashes);
 
     const byMethod = {};
-    for (const method of ["cash", "upi", "bank"]) {
+    for (const method of ["cash", "upi", "bank", "cheque"]) {
       const rows = lines.filter((l) => l.paymentMethod === method);
       byMethod[method] = { count: rows.length, amount: rows.reduce((sum, l) => sum + l.amount, 0) };
     }

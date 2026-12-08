@@ -11,7 +11,9 @@ import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
 import { nextSequentialCode } from "../utils/sequence.js";
 import {
+  calculateTrackedCreditUsage,
   calculateCustomerCreditPosition,
+  getCustomerCreditUsed,
   getCustomerOutstanding,
 } from "../utils/customer-outstanding.js";
 import { hasPermission } from "../middleware/auth.js";
@@ -220,9 +222,12 @@ export async function getCustomerCreditStatus(req,res,next) {
     }
     const customer = await Customer.findById(req.params.customerId).lean();
     if (!customer) throw httpError(404, "Customer not found.");
-    const outstanding = await getCustomerOutstanding(customer._id, customer.openingBalance);
+    const [outstanding, creditUsed] = await Promise.all([
+      getCustomerOutstanding(customer._id, customer.openingBalance),
+      getCustomerCreditUsed(customer._id),
+    ]);
     const limit = Number(customer.creditLimit) || 0;
-    const position = calculateCustomerCreditPosition(limit, outstanding);
+    const position = calculateCustomerCreditPosition(limit, creditUsed);
     res.json({
       customerId: customer._id,
       creditLimit: limit,
@@ -240,8 +245,16 @@ export async function getCustomerLedger(req,res,next) {
     const customer=await Customer.findById(req.params.customerId).lean();
     if(!customer)throw httpError(404,"Customer not found.");
     const [creditEntries,immediateEntries,payments] = await Promise.all([
-      WashEntry.find({customerId:customer._id,paymentType:"credit",status:{$ne:"cancelled"}}).sort({entryDate:1}).lean(),
-      WashEntry.find({customerId:customer._id,paymentType:"immediate",status:{$ne:"cancelled"}}).sort({entryDate:1}).lean(),
+      WashEntry.find({customerId:customer._id,paymentType:"credit",status:{$ne:"cancelled"}})
+        .populate("vehicleId","vehicleNumber")
+        .populate("washTypeId","name")
+        .sort({entryDate:1})
+        .lean(),
+      WashEntry.find({customerId:customer._id,paymentType:"immediate",status:{$ne:"cancelled"}})
+        .populate("vehicleId","vehicleNumber")
+        .populate("washTypeId","name")
+        .sort({entryDate:1})
+        .lean(),
       LedgerPayment.find({customerId:customer._id})
         .populate("bankAccountId","bankName accountName")
         .sort({paymentDate:1})
@@ -252,9 +265,33 @@ export async function getCustomerLedger(req,res,next) {
       .filter((payment)=>payment.status!=="cancelled")
       .forEach((payment)=>payment.allocations?.forEach((a)=>allocated.set(String(a.washEntryId), (allocated.get(String(a.washEntryId))||0)+a.amount)));
     const today=new Date();
+    const todayDay=Date.UTC(today.getFullYear(),today.getMonth(),today.getDate());
     const pendingEntries=creditEntries.map((entry)=>{
-      const outstanding=washEntryTotal(entry)-(allocated.get(String(entry._id))||0);
-      return {...entry,outstanding,overdue:Boolean(entry.dueDate&&outstanding>0&&new Date(entry.dueDate)<today)};
+      const totalAmount=washEntryTotal(entry);
+      const allocatedAmount=Math.min(totalAmount,allocated.get(String(entry._id))||0);
+      const outstanding=Math.max(0,totalAmount-allocatedAmount);
+      const dueDate=entry.dueDate ? new Date(entry.dueDate) : null;
+      const dueDay=dueDate&&Number.isFinite(dueDate.getTime())
+        ? Date.UTC(dueDate.getFullYear(),dueDate.getMonth(),dueDate.getDate())
+        : null;
+      const entryDate=new Date(entry.entryDate);
+      const entryDay=Number.isFinite(entryDate.getTime())
+        ? Date.UTC(entryDate.getFullYear(),entryDate.getMonth(),entryDate.getDate())
+        : todayDay;
+      const overdue=Boolean(dueDay!==null&&outstanding>0&&dueDay<todayDay);
+      const daysOverdue=overdue ? Math.floor((todayDay-dueDay)/86400000) : 0;
+      const ageDays=Math.max(0,Math.floor((todayDay-entryDay)/86400000));
+      return {
+        ...entry,
+        totalAmount,
+        allocatedAmount,
+        outstanding,
+        ageDays,
+        daysOverdue,
+        vehicleNumber:entry.vehicleId?.vehicleNumber||"",
+        washTypeName:entry.washTypeId?.name||"",
+        overdue,
+      };
     });
 
     const { lines, balance } = buildCustomerLedgerLines({
@@ -265,6 +302,8 @@ export async function getCustomerLedger(req,res,next) {
       payments,
     });
     const pending=pendingEntries.filter((e)=>e.outstanding>0);
+    const creditUsed=calculateTrackedCreditUsage(creditEntries);
+    const creditLimit=Number(customer.creditLimit)||0;
     res.json({
       customer,
       lines,
@@ -272,9 +311,11 @@ export async function getCustomerLedger(req,res,next) {
       overdueEntries:pending.filter((e)=>e.overdue),
       advance: Math.max(0, -balance),
       outstanding:balance,
-      creditLimit:customer.creditLimit,
+      creditLimit,
+      creditUsed,
+      creditRemaining:creditLimit>0?Math.max(0,creditLimit-creditUsed):null,
       creditPeriod:customer.creditPeriod,
-      creditLimitApproaching:Number(customer.creditLimit)>0&&balance>=Number(customer.creditLimit)*0.8,
+      creditLimitApproaching:creditLimit>0&&creditUsed>=creditLimit*0.8,
     });
   } catch(error){next(error);}
 }
