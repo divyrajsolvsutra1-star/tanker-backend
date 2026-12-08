@@ -3,6 +3,7 @@ import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
 import { Employee } from "../models/employee.model.js";
+import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
@@ -22,6 +23,7 @@ function dateRange(req, field = "date") {
  */
 export async function getCashFlowStatement(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const { fromDate, toDate } = dateRange(req);
     const [cashAccount, bankAccount] = await Promise.all([
       Account.findOne({ code: "1001" }),
@@ -139,6 +141,7 @@ export async function getVoucherRegister(req, res, next) {
 export async function getVehicleHistoryReport(req, res, next) {
   try {
     const { fromDate, toDate, filter } = dateRange(req, "entryDate");
+    filter.status = { $ne: "cancelled" };
     if (req.query.vehicleId) filter.vehicleId = req.query.vehicleId;
     if (req.query.customerId) filter.customerId = req.query.customerId;
 
@@ -193,6 +196,7 @@ export async function getVehicleHistoryReport(req, res, next) {
 export async function getEmployeeWorkReport(req, res, next) {
   try {
     const { fromDate, toDate, filter } = dateRange(req, "entryDate");
+    filter.status = { $ne: "cancelled" };
     if (req.query.employeeId) filter.employeeIds = req.query.employeeId;
 
     const [employees, entries] = await Promise.all([

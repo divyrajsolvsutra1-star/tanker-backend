@@ -7,6 +7,7 @@ import { SalaryTransaction } from "../models/salary.model.js";
 import { Customer } from "../models/customer.model.js";
 import { Employee } from "../models/employee.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
+import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
 
@@ -112,12 +113,65 @@ export function buildGeneralLedgerStatement(account, journals, fromDate) {
   return { lines, closingBalance: balance };
 }
 
+export function buildCashOrBankBookStatement(account, journals, fromDate, mode = "cash") {
+  const inKey = mode === "bank" ? "deposit" : "receipt";
+  const outKey = mode === "bank" ? "withdrawal" : "payment";
+  let balance = Number(account.openingBalance) || 0;
+  const lines = [];
+  let openingAdded = false;
+  const pushOpening = (date, particulars) => {
+    lines.push({
+      date: date || account.createdAt || new Date(),
+      particulars,
+      [inKey]: balance > 0 ? balance : 0,
+      [outKey]: balance < 0 ? Math.abs(balance) : 0,
+      balance,
+    });
+    openingAdded = true;
+  };
+  if (!fromDate) pushOpening(account.createdAt, "Opening Balance");
+
+  for (const journal of journals) {
+    const journalDate = new Date(journal.date);
+    const matchingLines = (journal.lines || []).filter((line) => {
+      const accountId = line.accountId?._id ?? line.accountId;
+      return String(accountId) === String(account._id);
+    });
+    if (fromDate && journalDate < fromDate) {
+      for (const line of matchingLines) {
+        balance += (line.debit || 0) - (line.credit || 0);
+      }
+      continue;
+    }
+    if (fromDate && !openingAdded) {
+      pushOpening(fromDate, "Opening Balance B/F");
+    }
+    for (const line of matchingLines) {
+      const inflow = line.debit || 0;
+      const outflow = line.credit || 0;
+      balance += inflow - outflow;
+      lines.push({
+        date: journal.date,
+        particulars: journal.narration,
+        [inKey]: inflow,
+        [outKey]: outflow,
+        balance,
+      });
+    }
+  }
+  if (fromDate && !openingAdded) pushOpening(fromDate, "Opening Balance B/F");
+  return { lines, closingBalance: balance };
+}
+
 export async function getTrialBalance(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
     const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
 
-    const balances = await getAccountBalances(fromDate, toDate);
+    // Trial balance reports cumulative ledger balances as of `toDate` so prior
+    // receivables, cash, and bank balances are never dropped mid-period.
+    const balances = await getAccountBalances(null, toDate);
     const lines = Object.values(balances).map(bal => ({
       code: bal.code,
       name: bal.name,
@@ -143,6 +197,7 @@ export async function getTrialBalance(req, res, next) {
 
 export async function getProfitAndLoss(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
     const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
 
@@ -166,6 +221,7 @@ export async function getProfitAndLoss(req, res, next) {
 
 export async function getBalanceSheet(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : new Date();
 
     const balances = await getAccountBalances(null, toDate);
@@ -207,6 +263,7 @@ export async function getBalanceSheet(req, res, next) {
 
 export async function getGeneralLedger(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const accountCode = req.query.accountCode;
     if (!accountCode) throw httpError(400, "Account code is required");
 
@@ -289,41 +346,24 @@ export async function getCashBook(req, res, next) {
     const journals = await Journal.find({
       "lines.accountId": cashAccount._id,
       status: "posted",
-      ...(fromDate || toDate) && { date: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) } }
+      ...(toDate && { date: { $lte: toDate } })
     }).populate("lines.accountId").sort({ date: 1 }).lean();
 
-    let balance = cashAccount.openingBalance || 0;
-    const lines = [];
-
-    lines.push({ date: new Date(), particulars: "Opening Balance", receipt: balance, payment: 0, balance });
-
-    for (const journal of journals) {
-      for (const line of journal.lines) {
-        if (String(line.accountId._id) === String(cashAccount._id)) {
-          balance = balance + (line.debit || 0) - (line.credit || 0);
-          lines.push({
-            date: journal.date,
-            particulars: journal.narration,
-            receipt: line.debit || 0,
-            payment: line.credit || 0,
-            balance
-          });
-        }
-      }
-    }
+    const { lines, closingBalance } = buildCashOrBankBookStatement(cashAccount, journals, fromDate, "cash");
 
     res.json({
       report: "Cash Book",
       fromDate,
       toDate,
       lines,
-      closingBalance: balance
+      closingBalance
     });
   } catch (error) { next(error); }
 }
 
 export async function getBankBook(req, res, next) {
   try {
+    await syncMissingBankOpeningJournals();
     const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
     const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
 
@@ -333,35 +373,17 @@ export async function getBankBook(req, res, next) {
     const journals = await Journal.find({
       "lines.accountId": bankAccount._id,
       status: "posted",
-      ...(fromDate || toDate) && { date: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) } }
+      ...(toDate && { date: { $lte: toDate } })
     }).populate("lines.accountId").sort({ date: 1 }).lean();
 
-    let balance = bankAccount.openingBalance || 0;
-    const lines = [];
-
-    lines.push({ date: new Date(), particulars: "Opening Balance", deposit: balance, withdrawal: 0, balance });
-
-    for (const journal of journals) {
-      for (const line of journal.lines) {
-        if (String(line.accountId._id) === String(bankAccount._id)) {
-          balance = balance + (line.debit || 0) - (line.credit || 0);
-          lines.push({
-            date: journal.date,
-            particulars: journal.narration,
-            deposit: line.debit || 0,
-            withdrawal: line.credit || 0,
-            balance
-          });
-        }
-      }
-    }
+    const { lines, closingBalance } = buildCashOrBankBookStatement(bankAccount, journals, fromDate, "bank");
 
     res.json({
       report: "Bank Book",
       fromDate,
       toDate,
       lines,
-      closingBalance: balance
+      closingBalance
     });
   } catch (error) { next(error); }
 }
@@ -455,21 +477,25 @@ export async function getExpenseReport(req, res, next) {
 
 export async function getWashTypeWiseReport(req, res, next) {
   try {
-    const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : new Date(new Date().getFullYear(), new Date().getMonth(), 1);
-    const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : new Date();
+    const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
+    const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
 
     const entries = await WashEntry.find({
-      entryDate: { $gte: fromDate, $lte: toDate }
+      status: { $ne: "cancelled" },
+      ...((fromDate || toDate) && {
+        entryDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
+      }),
     }).populate("washTypeId").lean();
 
     const byWashType = {};
     entries.forEach(entry => {
       const washType = entry.washTypeId?.name || "Unknown";
+      const total = washEntryTotal(entry);
       if (!byWashType[washType]) {
         byWashType[washType] = { count: 0, totalAmount: 0, immediate: 0, credit: 0 };
       }
       byWashType[washType].count++;
-      byWashType[washType].totalAmount += entry.savedRate;
+      byWashType[washType].totalAmount += total;
       if (entry.paymentType === "immediate") byWashType[washType].immediate++;
       else byWashType[washType].credit++;
     });
@@ -485,7 +511,7 @@ export async function getWashTypeWiseReport(req, res, next) {
 
     const totals = {
       count: entries.length,
-      totalAmount: entries.reduce((sum, e) => sum + e.savedRate, 0),
+      totalAmount: entries.reduce((sum, e) => sum + washEntryTotal(e), 0),
       immediate: entries.filter(e => e.paymentType === "immediate").length,
       credit: entries.filter(e => e.paymentType === "credit").length
     };
@@ -554,8 +580,9 @@ export async function getCustomerWiseReport(req, res, next) {
       }),
     };
 
-    const customers = await Customer.find({ status: "active" }).lean();
+    const customers = await Customer.find().lean();
     const customerIds = customers.map((customer) => customer._id);
+    const statusById = new Map(customers.map((c) => [String(c._id), c.status]));
     const [entries, periodPayments, creditEntries, allPayments] = await Promise.all([
       WashEntry.find({ ...periodEntryFilter, customerId: { $in: customerIds } }).lean(),
       LedgerPayment.find({ ...periodPaymentFilter, customerId: { $in: customerIds } }).lean(),
@@ -570,7 +597,13 @@ export async function getCustomerWiseReport(req, res, next) {
       }).lean(),
     ]);
 
-    const byCustomer = buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments);
+    const byCustomer = buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments)
+      .filter((row) =>
+        statusById.get(row.customerId) === "active"
+        || row.count > 0
+        || row.paid > 0
+        || Math.abs(row.outstanding) > 0.001,
+      );
 
     res.json({
       report: "Customer-wise Report",

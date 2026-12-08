@@ -6,8 +6,9 @@ import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { BankAccount } from "../models/bank-account.model.js";
 import { WashType } from "../models/wash-type.model.js";
-import { Account } from "../models/accounting.model.js";
+import { Account, Journal } from "../models/accounting.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
+import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
 const DASHBOARD_PERIODS = ["today", "last30", "month", "year", "all", "custom"];
 
@@ -151,14 +152,15 @@ export async function getDashboard(req, res, next) {
         ? "%Y-%m"
         : "%Y-%m-%d";
     const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
+    await syncMissingBankOpeningJournals();
     const [
-      todayEntries, todayVehicles, customers, expenses, periodExpenses, expenseByCategory, payments, immediatePayments,
-      bankAccounts, washTypes, washEntries, collectionTrend, immediateCollectionTrend,
+      todayEntries, todayVehicles, allCustomers, expenses, periodExpenses, expenseByCategory, payments, immediatePayments,
+      allBankAccounts, washTypes, washEntries, collectionTrend, immediateCollectionTrend,
       expenseTrend, monthCollections, monthImmediateCollections, topWasherRows, unassignedWashes
     ] = await Promise.all([
       WashEntry.countDocuments({ entryDate: periodDateFilter }),
       WashEntry.distinct("vehicleId", { entryDate: periodDateFilter }),
-      Customer.find({ status:"active" }).lean(),
+      Customer.find().lean(),
       Expense.aggregate([{ $match: { status: "active", expenseDate: { $gte: monthStart, $lte: now } } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Expense.aggregate([{ $match: { status: "active", expenseDate: periodDateFilter } }, { $group: { _id: null, total: { $sum: "$amount" } } }]),
       Expense.aggregate([
@@ -171,8 +173,8 @@ export async function getDashboard(req, res, next) {
         { $match: { entryDate: periodDateFilter, paymentType: "immediate", status: { $ne: "cancelled" } } },
         { $group: { _id: "$paymentMethod", total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } },
       ]),
-      BankAccount.find({active:true}).lean(),
-      WashType.find({active:true}).lean(),
+      BankAccount.find().lean(),
+      WashType.find({ active: true }).lean(),
       WashEntry.find({ entryDate: periodDateFilter }).populate("washTypeId").lean(),
       LedgerPayment.aggregate(moneyTrendPipeline("paymentDate", trendDateFilter, trendFormat, timezone, { status: { $ne: "cancelled" } })),
       WashEntry.aggregate(moneyTrendPipeline("entryDate", trendDateFilter, trendFormat, timezone, {
@@ -222,30 +224,49 @@ export async function getDashboard(req, res, next) {
       }),
     ]);
     const statuses = countCurrentWashStatuses(washEntries);
-    const openingOutstanding = customers.reduce((sum,c) => sum + Number(c.openingBalance || 0), 0);
+    const periodCreditEntries = washEntries.filter(
+      (entry) => entry.paymentType === "credit" && entry.status !== "cancelled",
+    );
+    const periodCreditAmount = periodCreditEntries.reduce(
+      (sum, entry) => sum + washEntryTotal(entry),
+      0,
+    );
+    const periodCreditCount = periodCreditEntries.length;
+    const periodCreditVehicles = new Set(
+      periodCreditEntries
+        .map((entry) => String(entry.vehicleId || ""))
+        .filter(Boolean),
+    ).size;
+    const customers = allCustomers.filter((customer) => customer.status === "active");
+    const openingOutstanding = allCustomers.reduce((sum, c) => sum + Number(c.openingBalance || 0), 0);
+    const allCustomerIds = allCustomers.map((customer) => customer._id);
     const [washAmount, customerPayments] = await Promise.all([
       WashEntry.aggregate([
-        { $match:{
-          customerId:{ $in:customers.map((customer)=>customer._id) },
-          paymentType:"credit",
-          status:{ $ne:"cancelled" },
-          entryDate:{ $lte:end },
-        } },
-        { $group:{ _id:null,total:{ $sum:{ $ifNull:["$totalAmount","$savedRate"] } } } }
+        {
+          $match: {
+            customerId: { $in: allCustomerIds },
+            paymentType: "credit",
+            status: { $ne: "cancelled" },
+            entryDate: { $lte: end },
+          }
+        },
+        { $group: { _id: null, total: { $sum: { $ifNull: ["$totalAmount", "$savedRate"] } } } }
       ]),
       LedgerPayment.aggregate([
-        { $match:{
-          status:{ $ne:"cancelled" },
-          customerId:{ $in:customers.map((customer)=>customer._id) },
-          paymentDate:{ $lte:end },
-        } },
-        { $group:{ _id:null,total:{ $sum:"$amount" } } }
+        {
+          $match: {
+            status: { $ne: "cancelled" },
+            customerId: { $in: allCustomerIds },
+            paymentDate: { $lte: end },
+          }
+        },
+        { $group: { _id: null, total: { $sum: "$amount" } } }
       ])
     ]);
     const totalCustomerOutstanding = openingOutstanding
       + (washAmount[0]?.total || 0)
       - (customerPayments[0]?.total || 0);
-    const todayCollections = [...payments, ...immediatePayments].reduce((sum,row) => sum + row.total,0);
+    const todayCollections = [...payments, ...immediatePayments].reduce((sum, row) => sum + row.total, 0);
     const collectionByMethod = {};
     for (const row of [...payments, ...immediatePayments]) {
       collectionByMethod[row._id] = (collectionByMethod[row._id] || 0) + row.total;
@@ -254,43 +275,68 @@ export async function getDashboard(req, res, next) {
       type.name,
       washEntries.filter((entry) => String(entry.washTypeId?._id) === String(type._id)).length
     ]));
-    const bankBalances = await Promise.all(bankAccounts.map(async (account) => {
-      const tx = await CashBankTransaction.aggregate([
-        { $match:{ $or:[{toAccountId:account._id},{fromAccountId:account._id}] } },
-        { $group:{ _id:null,
-          in:{ $sum:{ $cond:[{$eq:["$toAccountId",account._id]},"$amount",0] } },
-          out:{ $sum:{ $cond:[{$eq:["$fromAccountId",account._id]},"$amount",0] } }
-        } }
-      ]);
-      const row = tx[0];
-      return { id:account._id,name:account.accountName,bankName:account.bankName,balance:Number(account.openingBalance||0)+(row?.in||0)-(row?.out||0) };
-    }));
-    const cashTx = await CashBankTransaction.aggregate([
-      { $match:{ transactionDate:{ $lte:now } } },
-      {
-        $group: {
-          _id: null,
-          receipts: { $sum: { $cond: [{ $eq: ["$type", "cash_in"] }, "$amount", 0] } },
-          bankToCash: { $sum: { $cond: [{ $eq: ["$type", "bank_to_cash"] }, "$amount", 0] } },
-          cashOutflows: { $sum: { $cond: [{ $eq: ["$type", "cash_out"] }, "$amount", 0] } },
-          cashToBank: { $sum: { $cond: [{ $eq: ["$type", "cash_to_bank"] }, "$amount", 0] } },
-        },
-      },
+      const bankBalancesRaw = await Promise.all(allBankAccounts.map(async (account) => {
+        const tx = await CashBankTransaction.aggregate([
+          { $match: { transactionDate: { $lte: now }, $or: [{ toAccountId: account._id }, { fromAccountId: account._id }] } },
+          {
+            $group: {
+              _id: null,
+              in: { $sum: { $cond: [{ $eq: ["$toAccountId", account._id] }, "$amount", 0] } },
+              out: { $sum: { $cond: [{ $eq: ["$fromAccountId", account._id] }, "$amount", 0] } }
+            }
+          }
+        ]);
+        const row = tx[0];
+        return {
+          id: account._id,
+          name: account.accountName,
+          bankName: account.bankName,
+          active: account.active !== false,
+          balance: Number(account.openingBalance || 0) + (row?.in || 0) - (row?.out || 0),
+        };
+      }));
+            const bankBalances = bankBalancesRaw
+              .filter((b) => b.active || Math.abs(b.balance) > 0.001)
+              .map(({ active, ...rest }) => rest);
+            const cashAccount = await Account.findOne({ code: "1001" }).lean();
+            const [cashTx, manualCashAgg] = await Promise.all([
+              CashBankTransaction.aggregate([
+                { $match: { transactionDate: { $lte: now } } },
+                {
+                  $group: {
+                    _id: null,
+                    receipts: { $sum: { $cond: [{ $eq: ["$type", "cash_in"] }, "$amount", 0] } },
+                    bankToCash: { $sum: { $cond: [{ $eq: ["$type", "bank_to_cash"] }, "$amount", 0] } },
+                    cashOutflows: { $sum: { $cond: [{ $eq: ["$type", "cash_out"] }, "$amount", 0] } },
+                    cashToBank: { $sum: { $cond: [{ $eq: ["$type", "cash_to_bank"] }, "$amount", 0] } },
+                  },
+                },
+      ]),
+        cashAccount
+        ? Journal.aggregate([
+          { $match: { status: "posted", referenceType: "Manual", date: { $lte: now }, "lines.accountId": cashAccount._id } },
+          { $unwind: "$lines" },
+          { $match: { "lines.accountId": cashAccount._id } },
+          { $group: { _id: null, net: { $sum: { $subtract: [{ $ifNull: ["$lines.debit", 0] }, { $ifNull: ["$lines.credit", 0] }] } } } },
+        ])
+      : Promise.resolve([]),
     ]);
     // Cash in hand includes the opening balance on the Cash ledger account
-    // (1001), matching the Cash Book report.
-    const cashAccount = await Account.findOne({ code: "1001" }).lean();
+    // (1001) plus any manual cash journals, matching the Cash Book report.
     const cashOpening = Number(cashAccount?.openingBalance || 0);
+    const manualCashAdjustments = Number(manualCashAgg[0]?.net || 0);
     const cashBalanceBreakdown = {
       openingBalance: cashOpening,
       receipts: cashTx[0]?.receipts || 0,
       bankToCash: cashTx[0]?.bankToCash || 0,
       cashOutflows: cashTx[0]?.cashOutflows || 0,
       cashToBank: cashTx[0]?.cashToBank || 0,
+      manualAdjustments: manualCashAdjustments,
     };
     const cashBalance = cashBalanceBreakdown.openingBalance
       + cashBalanceBreakdown.receipts
       + cashBalanceBreakdown.bankToCash
+      + cashBalanceBreakdown.manualAdjustments
       - cashBalanceBreakdown.cashOutflows
       - cashBalanceBreakdown.cashToBank;
     const collectionTrendByKey = {};
@@ -359,20 +405,23 @@ export async function getDashboard(req, res, next) {
     }
     res.json({
       period,
-      todayWashEntries:todayEntries,
-      todayVehicles:todayVehicles.length,
-      washTypeSummary:washSummary,
-      statuses:{ booked:statuses.booked||0,washing:statuses.washing||0,completed:statuses.completed||0,delivered:statuses.delivered||0,cancelled:statuses.cancelled||0 },
+      todayWashEntries: todayEntries,
+      todayVehicles: todayVehicles.length,
+      washTypeSummary: washSummary,
+      statuses: { booked: statuses.booked || 0, washing: statuses.washing || 0, completed: statuses.completed || 0, delivered: statuses.delivered || 0, cancelled: statuses.cancelled || 0 },
       todayCollections,
       collectionByMethod,
       totalCustomerOutstanding,
       cashBalance,
       cashBalanceBreakdown,
       bankBalances,
-      monthlyExpenses:expenses[0]?.total||0,
-      monthlyCollections:(monthCollections[0]?.total||0) + (monthImmediateCollections[0]?.total||0),
-      periodExpenses:periodExpenses[0]?.total||0,
-      expenseByCategory:expenseByCategory.map((row) => ({ category: row._id, total: row.total })),
+      monthlyExpenses: expenses[0]?.total || 0,
+      monthlyCollections: (monthCollections[0]?.total || 0) + (monthImmediateCollections[0]?.total || 0),
+      periodCreditAmount,
+      periodCreditCount,
+      periodCreditVehicles,
+      periodExpenses: periodExpenses[0]?.total || 0,
+      expenseByCategory: expenseByCategory.map((row) => ({ category: row._id, total: row.total })),
       topWashers: topWasherRows.map((row) => ({
         employeeId: String(row.employeeId),
         name: row.name,

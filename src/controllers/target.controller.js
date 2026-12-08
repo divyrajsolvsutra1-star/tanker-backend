@@ -46,7 +46,7 @@ export async function getMonthlyTarget(req, res, next) {
       ]),
       WashEntry.countDocuments({ entryDate: window, status: { $ne: "cancelled" } }),
       LedgerPayment.aggregate([
-        { $match: { paymentDate: window } },
+        { $match: { status: { $ne: "cancelled" }, paymentDate: window } },
         { $group: { _id: null, total: { $sum: "$amount" } } },
       ]),
       Expense.aggregate([

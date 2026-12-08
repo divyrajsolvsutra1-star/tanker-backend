@@ -1,15 +1,26 @@
 import { Account, Journal } from "../models/accounting.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
+import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 import { nextSequentialCode } from "../utils/sequence.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
+
+export function buildReversalLines(lines = []) {
+  return lines.map((line) => ({
+    accountId: line.accountId,
+    debit: line.credit,
+    credit: line.debit,
+    description: `Reversal: ${line.description || ""}`.trim(),
+  }));
+}
 
 const VOUCHER_PREFIX = { receipt: "RCV", payment: "PAY", contra: "CON", journal: "JV", expense: "EXP", adjustment: "ADJ" };
 
 export async function listAccounts(req, res, next) {
   try {
     await ensureDefaultAccounts();
+    await syncMissingBankOpeningJournals();
     const filter = {};
     if (req.query.type) filter.type = req.query.type;
     if (req.query.active !== undefined) filter.active = req.query.active === "true";
@@ -150,18 +161,19 @@ export async function reverseJournalVoucher(req, res, next) {
   try {
     const original = await Journal.findById(req.params.id);
     if (!original) throw httpError(404, "Voucher not found.");
-    if (original.status === "cancelled") throw httpError(409, "This voucher has already been reversed.");
+    const existingReversal = await Journal.findOne({ reversalOf: original._id }).lean();
+    if (original.status === "cancelled" || existingReversal) {
+      throw httpError(409, "This voucher has already been reversed.");
+    }
+    if (original.reversalOf) {
+      throw httpError(409, "A reversal voucher cannot be reversed again.");
+    }
 
     const reversal = await Journal.create({
       voucherNumber: await nextSequentialCode(Journal, "voucherNumber", `ADJ-${new Date().getFullYear()}`, 6),
       voucherType: "adjustment",
       date: new Date(),
-      lines: original.lines.map((line) => ({
-        accountId: line.accountId,
-        debit: line.credit,
-        credit: line.debit,
-        description: `Reversal: ${line.description || ""}`.trim(),
-      })),
+      lines: buildReversalLines(original.lines),
       narration: `Reversal of ${original.voucherNumber}${req.body?.reason ? ` - ${req.body.reason}` : ""}`,
       referenceType: original.referenceType,
       referenceId: original.referenceId,
@@ -170,8 +182,7 @@ export async function reverseJournalVoucher(req, res, next) {
       createdBy: req.auth?._id,
     });
 
-    original.status = "cancelled";
-    await original.save();
+    // Keep original status as "posted" so both entries stay in the books and net to zero.
     await AuditLog.create({ userId: req.auth?._id, action: "update", entityType: "Journal", entityId: original._id, changes: { reversedBy: reversal.voucherNumber, reason: req.body?.reason }, ipAddress: req.ip });
 
     res.status(201).json({ item: reversal });
