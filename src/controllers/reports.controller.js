@@ -597,13 +597,18 @@ export async function getCustomerWiseReport(req, res, next) {
       }).lean(),
     ]);
 
+    const customerMap = new Map(customers.map((c) => [String(c._id), c]));
     const byCustomer = buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments)
       .filter((row) =>
         statusById.get(row.customerId) === "active"
         || row.count > 0
         || row.paid > 0
         || Math.abs(row.outstanding) > 0.001,
-      );
+      )
+      .map((row) => ({
+        ...row,
+        openingBalance: Number(customerMap.get(row.customerId)?.openingBalance) || 0,
+      }));
 
     res.json({
       report: "Customer-wise Report",
@@ -612,6 +617,7 @@ export async function getCustomerWiseReport(req, res, next) {
       byCustomer,
       summary: {
         customers: byCustomer.length,
+        totalOpening: byCustomer.reduce((sum, row) => sum + row.openingBalance, 0),
         totalWashes: byCustomer.reduce((sum, row) => sum + row.count, 0),
         totalAmount: byCustomer.reduce((sum, row) => sum + row.turnover, 0),
         totalPayments: byCustomer.reduce((sum, row) => sum + row.paid, 0),
