@@ -37,7 +37,7 @@ function publicUser(user) {
 
 export async function listUsers(_req, res, next) {
   try {
-    const users = await User.find()
+    const users = await User.find({ role: { $ne: "owner_admin" } })
       .select("displayName email role status mustChangePassword employeeId createdAt")
       .populate("employeeId", "name")
       .sort({ createdAt: -1 })
@@ -148,7 +148,10 @@ export async function inviteUser(req, res, next) {
     if (role === "washer" || role === "washer_employee") {
       throw httpError(400, "Create washer accounts from an active Employee record.");
     }
-    if (role !== "owner_admin" && !(await RolePermission.exists({ role }))) {
+    if (role === "owner_admin") {
+      throw httpError(400, "Owner/Admin access cannot be assigned to staff accounts.");
+    }
+    if (!(await RolePermission.exists({ role }))) {
       throw httpError(400, "The selected role does not exist.");
     }
 
@@ -206,10 +209,13 @@ export async function updateUserRole(req, res, next) {
     if (!mongoose.isValidObjectId(id)) {
       throw httpError(400, "User ID is invalid.");
     }
-    if (
-      typeof role !== "string" ||
-      (role !== "owner_admin" && !(await RolePermission.exists({ role })))
-    ) {
+    if (typeof role !== "string") {
+      throw httpError(400, "The selected role does not exist.");
+    }
+    if (role === "owner_admin") {
+      throw httpError(400, "Owner/Admin access cannot be assigned to staff accounts.");
+    }
+    if (!(await RolePermission.exists({ role }))) {
       throw httpError(400, "The selected role does not exist.");
     }
 
@@ -407,6 +413,9 @@ export async function updateUserDetails(req, res, next) {
     }
 
     if (typeof role === "string") {
+      if (role === "owner_admin" && user.role !== "owner_admin") {
+        throw httpError(400, "Owner/Admin access cannot be assigned to staff accounts.");
+      }
       if (role !== "owner_admin" && !(await RolePermission.exists({ role }))) {
         throw httpError(400, "The selected role does not exist.");
       }

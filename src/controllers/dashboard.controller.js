@@ -229,11 +229,16 @@ export async function getDashboard(req, res, next) {
           customerId:{ $in:customers.map((customer)=>customer._id) },
           paymentType:"credit",
           status:{ $ne:"cancelled" },
+          entryDate:{ $lte:end },
         } },
         { $group:{ _id:null,total:{ $sum:{ $ifNull:["$totalAmount","$savedRate"] } } } }
       ]),
       LedgerPayment.aggregate([
-        { $match:{ status:{ $ne:"cancelled" }, customerId:{ $in:customers.map((customer)=>customer._id) } } },
+        { $match:{
+          status:{ $ne:"cancelled" },
+          customerId:{ $in:customers.map((customer)=>customer._id) },
+          paymentDate:{ $lte:end },
+        } },
         { $group:{ _id:null,total:{ $sum:"$amount" } } }
       ])
     ]);
