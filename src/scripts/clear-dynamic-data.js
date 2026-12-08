@@ -19,6 +19,10 @@ import { SalaryTransaction } from "../models/salary.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { User } from "../models/user.model.js";
+import { AuthSession } from "../models/auth-session.model.js";
+import { Cargo } from "../models/cargo.model.js";
+import { MonthlyTarget } from "../models/monthly-target.model.js";
+import { ReceiptShare } from "../models/receipt-share.model.js";
 import { initializeDefaults } from "../config/seed-defaults.js";
 
 async function clearData() {
@@ -39,6 +43,10 @@ async function clearData() {
   const delBankAccounts = await BankAccount.deleteMany({});
   const delSalaries = await SalaryTransaction.deleteMany({});
   const delAuditLogs = await AuditLog.deleteMany({});
+  const delAuthSessions = await AuthSession.deleteMany({});
+  const delCargos = await Cargo.deleteMany({});
+  const delTargets = await MonthlyTarget.deleteMany({});
+  const delReceiptShares = await ReceiptShare.deleteMany({});
 
   // Reset WashType company rates
   await WashType.updateMany({}, { rates: [] });
@@ -61,9 +69,13 @@ async function clearData() {
   console.log("- Bank accounts deleted:", delBankAccounts.deletedCount);
   console.log("- Salary transactions deleted:", delSalaries.deletedCount);
   console.log("- Audit logs deleted:", delAuditLogs.deletedCount);
+  console.log("- Auth sessions deleted:", delAuthSessions.deletedCount);
+  console.log("- Cargo records deleted:", delCargos.deletedCount);
+  console.log("- Monthly targets deleted:", delTargets.deletedCount);
+  console.log("- Receipt shares deleted:", delReceiptShares.deletedCount);
 
-  const remainingUsers = await User.find({}, "email role displayName status").lean();
-  console.log("\nPreserved Users:", remainingUsers);
+  const remainingUserCount = await User.countDocuments();
+  console.log("\nPreserved login accounts:", remainingUserCount);
 
   await mongoose.disconnect();
   console.log("\nDatabase cleaned successfully: 0 dynamic records remaining.");

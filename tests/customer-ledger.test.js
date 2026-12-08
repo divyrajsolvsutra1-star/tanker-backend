@@ -16,7 +16,7 @@ test("payment allocation rejects assigning the same wash more than once", () => 
   ]), null);
 });
 
-test("immediate wash displays both charge and payment without changing the due balance", () => {
+test("immediate wash displays once as counter-paid without changing the due balance", () => {
   const result = buildCustomerLedgerLines({
     openingBalance: 0,
     openingDate: new Date("2026-04-12T08:00:00.000Z"),
@@ -29,8 +29,9 @@ test("immediate wash displays both charge and payment without changing the due b
     }],
   });
 
-  assert.equal(result.lines[1].debit, 413);
-  assert.equal(result.lines[1].credit, 413);
+  assert.equal(result.lines[1].debit, 0);
+  assert.equal(result.lines[1].credit, 0);
+  assert.equal(result.lines[1].settled, 413);
   assert.equal(result.lines[1].balance, 0);
   assert.equal(result.lines[1].washEntryId, "wash-1");
 });

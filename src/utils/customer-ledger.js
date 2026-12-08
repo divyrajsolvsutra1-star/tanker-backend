@@ -66,8 +66,9 @@ export function buildCustomerLedgerLines({
       date: entry.entryDate,
       type: "Immediate Wash (Paid at Counter)",
       reference: entry.entryNumber,
-      debit: washEntryTotal(entry),
-      credit: washEntryTotal(entry),
+      debit: 0,
+      credit: 0,
+      settled: washEntryTotal(entry),
       ...(entry._id ? { washEntryId: String(entry._id) } : {}),
     })),
   ];
