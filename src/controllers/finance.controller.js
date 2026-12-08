@@ -249,20 +249,60 @@ export async function getCustomerCreditStatus(req, res, next) {
     }
     const customer = await Customer.findById(req.params.customerId).lean();
     if (!customer) throw httpError(404, "Customer not found.");
-    const [outstanding, creditUsed] = await Promise.all([
+    const now = new Date();
+    const [outstanding, creditUsed, overdueEntries] = await Promise.all([
       getCustomerOutstanding(customer._id, customer.openingBalance),
-      getCustomerCreditUsed(customer._id),
+      getCustomerCreditUsed(customer._id, customer.openingBalance),
+      WashEntry.find({
+        customerId: customer._id,
+        paymentType: "credit",
+        status: { $ne: "cancelled" },
+        dueDate: { $lt: now },
+      }).select("_id savedRate totalAmount").lean(),
     ]);
-    const limit = Number(customer.creditLimit) || 0;
+    let overdueCount = 0;
+    let overdueAmount = 0;
+    if (overdueEntries.length > 0) {
+      const overdueIds = overdueEntries.map((e) => e._id);
+      const allocs = await LedgerPayment.aggregate([
+        { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": { $in: overdueIds } } },
+        { $unwind: "$allocations" },
+        { $match: { "allocations.washEntryId": { $in: overdueIds } } },
+        { $group: { _id: "$allocations.washEntryId", total: { $sum: "$allocations.amount" } } },
+      ]);
+      const allocMap = new Map(allocs.map((a) => [String(a._id), a.total]));
+      for (const entry of overdueEntries) {
+        const dueRem = washEntryTotal(entry) - (allocMap.get(String(entry._id)) || 0);
+        if (dueRem > 0.001) {
+          overdueCount += 1;
+          overdueAmount += dueRem;
+        }
+      }
+    }
+    const creditAllowed = customer.paymentTerms !== "immediate";
+    const limit = creditAllowed ? (Number(customer.creditLimit) || 0) : 0;
+    const effectiveCreditDays = !creditAllowed
+      ? 0
+      : Number(customer.creditPeriod) > 0
+        ? Number(customer.creditPeriod)
+        : customer.paymentTerms === "15_days"
+          ? 15
+          : customer.paymentTerms === "30_days"
+            ? 30
+            : 0;
     const position = calculateCustomerCreditPosition(limit, creditUsed);
     res.json({
       customerId: customer._id,
+      creditAllowed,
       creditLimit: limit,
       creditPeriod: customer.creditPeriod || 0,
+      effectiveCreditDays,
       paymentTerms: customer.paymentTerms,
       outstanding,
       creditUsed: position.used,
       remaining: position.remaining,
+      overdueCount,
+      overdueAmount,
     });
   } catch (error) { next(error); }
 }
@@ -329,8 +369,8 @@ export async function getCustomerLedger(req, res, next) {
       payments,
     });
     const pending = pendingEntries.filter((e) => e.outstanding > 0);
-    const creditUsed = calculateTrackedCreditUsage(creditEntries);
-    const creditLimit = Number(customer.creditLimit) || 0;
+    const creditUsed = calculateTrackedCreditUsage(creditEntries, payments, customer.openingBalance);
+    const creditLimit = customer.paymentTerms === "immediate" ? 0 : (Number(customer.creditLimit) || 0);
     res.json({
       customer,
       lines,

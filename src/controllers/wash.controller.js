@@ -69,6 +69,15 @@ export function validateCertificateVerificationStatus(status, verify) {
   }
 }
 
+export function validateDeliveryVerification(status, certificateVerification) {
+  if (status === "delivered" && !certificateVerification?.verifiedAt) {
+    throw httpError(
+      409,
+      "Verify the cleaning certificate before delivering this vehicle.",
+    );
+  }
+}
+
 export function planPaymentAdjustmentAfterWashEntryDelete(payment, washEntryId) {
   const removedAmount = payment.allocations
     .filter((allocation) => String(allocation.washEntryId) === String(washEntryId))
@@ -384,9 +393,15 @@ export async function createWashEntry(req, res, next) {
     let creditApprovalStatus = "not_required";
     let creditSnapshot;
     if (paymentType === "credit") {
+      if (customer.paymentTerms === "immediate") {
+        throw httpError(
+          409,
+          "Credit is disabled because this customer's payment terms are set to Immediate. Choose immediate payment or update Payment Terms.",
+        );
+      }
       const [outstandingBefore, creditUsedBefore] = await Promise.all([
         getCustomerOutstanding(customer._id, customer.openingBalance),
-        getCustomerCreditUsed(customer._id),
+        getCustomerCreditUsed(customer._id, customer.openingBalance),
       ]);
       const position = calculateCustomerCreditPosition(
         customer.creditLimit,
@@ -687,6 +702,7 @@ export async function updateWashStatus(req, res, next) {
     if (item.status === "delivered" && status !== "cancelled") {
       throw httpError(409, "Delivered wash entries cannot change status further.");
     }
+    validateDeliveryVerification(status, item.certificateVerification);
     if (status === "cancelled") {
       const allocated = await LedgerPayment.aggregate([
         { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": item._id } },
@@ -730,110 +746,110 @@ export async function updateWashStatus(req, res, next) {
     }
     const previousStatus = item.status;
     item.status = status;
-      if (status === "washing" && previousStatus !== "washing" && item.certificateVerification) {
-        item.certificateVerification.verifiedAt = undefined;
-        item.certificateVerification.verifiedBy = undefined;
-      }
-      item.statusHistory.push({ status, changedBy: req.auth?._id, changedAt: new Date(), note: req.body?.note });
-      await item.save();
-      await AuditLog.create({ userId: req.auth?._id, action: "status_update", entityType: "WashEntry", entityId: item._id, changes: { status, note: req.body?.note }, ipAddress: req.ip });
-      if (req.auth?.employeeId) {
-        const operationalItem = await WashEntry.findById(item._id)
-          .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName cargoName status entryDate")
-          .populate("customerId", "name")
-          .populate("vehicleId", "vehicleNumber driverName")
-          .populate("washTypeId", "name durationMinutes")
-          .populate("employeeIds", "name")
-          .lean();
-        return res.json({ item: operationalItem });
-      }
-      res.json({ item });
-    } catch (error) { next(error); }
-  }
+    if (status === "washing" && previousStatus !== "washing" && item.certificateVerification) {
+      item.certificateVerification.verifiedAt = undefined;
+      item.certificateVerification.verifiedBy = undefined;
+    }
+    item.statusHistory.push({ status, changedBy: req.auth?._id, changedAt: new Date(), note: req.body?.note });
+    await item.save();
+    await AuditLog.create({ userId: req.auth?._id, action: "status_update", entityType: "WashEntry", entityId: item._id, changes: { status, note: req.body?.note }, ipAddress: req.ip });
+    if (req.auth?.employeeId) {
+      const operationalItem = await WashEntry.findById(item._id)
+        .select("_id entryNumber customerId vehicleId washTypeId employeeIds driverName cargoName status entryDate")
+        .populate("customerId", "name")
+        .populate("vehicleId", "vehicleNumber driverName")
+        .populate("washTypeId", "name durationMinutes")
+        .populate("employeeIds", "name")
+        .lean();
+      return res.json({ item: operationalItem });
+    }
+    res.json({ item });
+  } catch (error) { next(error); }
+}
 
 export async function deleteWashEntry(req, res, next) {
-    try {
-      if (!mongoose.isValidObjectId(req.params.id)) {
-        throw httpError(400, "Wash entry ID is invalid.");
-      }
-
-      const item = await WashEntry.findOne({
-        _id: req.params.id,
-        ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
-      });
-      if (!item) throw httpError(404, "Wash entry not found.");
-
-      const linkedPayments = await LedgerPayment.find({
-        status: { $ne: "cancelled" },
-        "allocations.washEntryId": item._id,
-      });
-      const paymentUpdates = linkedPayments.map((payment) => ({
-        payment,
-        ...planPaymentAdjustmentAfterWashEntryDelete(payment, item._id),
-      }));
-
-      const paymentIds = linkedPayments.map((payment) => payment._id);
-      const [washJournals, washTransactions, paymentJournals, paymentTransactions] = await Promise.all([
-        Journal.find({ referenceType: "WashEntry", referenceId: item._id }),
-        CashBankTransaction.find({ referenceType: "WashEntry", referenceId: item._id }),
-        Journal.find({ referenceType: "LedgerPayment", referenceId: { $in: paymentIds } }),
-        CashBankTransaction.find({ referenceType: "LedgerPayment", referenceId: { $in: paymentIds } }),
-      ]);
-      await AuditLog.deleteMany({
-        $or: [
-          { entityType: "WashEntry", entityId: item._id },
-          { entityType: "LedgerPayment", entityId: { $in: paymentIds } },
-          { entityType: "Journal", entityId: { $in: [...washJournals, ...paymentJournals].map((record) => record._id) } },
-          { entityType: "CashBankTransaction", entityId: { $in: [...washTransactions, ...paymentTransactions].map((record) => record._id) } },
-        ],
-      });
-
-      for (const { payment, remainingAmount, remainingAllocations } of paymentUpdates) {
-        if (remainingAmount <= 0) {
-          await Journal.deleteMany({
-            referenceType: "LedgerPayment",
-            referenceId: payment._id,
-          });
-          await CashBankTransaction.deleteMany({
-            referenceType: "LedgerPayment",
-            referenceId: payment._id,
-          });
-          await payment.deleteOne();
-        } else {
-          const linkedJournals = paymentJournals.filter(
-            (journal) => String(journal.referenceId) === String(payment._id),
-          );
-          for (const journal of linkedJournals) {
-            const debitTotal = journal.lines.reduce((sum, line) => sum + line.debit, 0);
-            const creditTotal = journal.lines.reduce((sum, line) => sum + line.credit, 0);
-            journal.lines = journal.lines.map((line) => ({
-              accountId: line.accountId,
-              debit: debitTotal > 0
-                ? Number((line.debit / debitTotal * remainingAmount).toFixed(2))
-                : 0,
-              credit: creditTotal > 0
-                ? Number((line.credit / creditTotal * remainingAmount).toFixed(2))
-                : 0,
-              description: line.description,
-            }));
-            await journal.save();
-          }
-          await CashBankTransaction.updateMany(
-            { referenceType: "LedgerPayment", referenceId: payment._id },
-            { $set: { amount: remainingAmount } },
-          );
-          payment.amount = remainingAmount;
-          payment.allocations = remainingAllocations;
-          await payment.save();
-        }
-      }
-
-      await Journal.deleteMany({ referenceType: "WashEntry", referenceId: item._id });
-      await CashBankTransaction.deleteMany({ referenceType: "WashEntry", referenceId: item._id });
-      await WashEntry.deleteOne({ _id: item._id });
-
-      return res.status(204).end();
-    } catch (error) {
-      return next(error);
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) {
+      throw httpError(400, "Wash entry ID is invalid.");
     }
+
+    const item = await WashEntry.findOne({
+      _id: req.params.id,
+      ...(req.auth?.employeeId ? { employeeIds: req.auth.employeeId } : {}),
+    });
+    if (!item) throw httpError(404, "Wash entry not found.");
+
+    const linkedPayments = await LedgerPayment.find({
+      status: { $ne: "cancelled" },
+      "allocations.washEntryId": item._id,
+    });
+    const paymentUpdates = linkedPayments.map((payment) => ({
+      payment,
+      ...planPaymentAdjustmentAfterWashEntryDelete(payment, item._id),
+    }));
+
+    const paymentIds = linkedPayments.map((payment) => payment._id);
+    const [washJournals, washTransactions, paymentJournals, paymentTransactions] = await Promise.all([
+      Journal.find({ referenceType: "WashEntry", referenceId: item._id }),
+      CashBankTransaction.find({ referenceType: "WashEntry", referenceId: item._id }),
+      Journal.find({ referenceType: "LedgerPayment", referenceId: { $in: paymentIds } }),
+      CashBankTransaction.find({ referenceType: "LedgerPayment", referenceId: { $in: paymentIds } }),
+    ]);
+    await AuditLog.deleteMany({
+      $or: [
+        { entityType: "WashEntry", entityId: item._id },
+        { entityType: "LedgerPayment", entityId: { $in: paymentIds } },
+        { entityType: "Journal", entityId: { $in: [...washJournals, ...paymentJournals].map((record) => record._id) } },
+        { entityType: "CashBankTransaction", entityId: { $in: [...washTransactions, ...paymentTransactions].map((record) => record._id) } },
+      ],
+    });
+
+    for (const { payment, remainingAmount, remainingAllocations } of paymentUpdates) {
+      if (remainingAmount <= 0) {
+        await Journal.deleteMany({
+          referenceType: "LedgerPayment",
+          referenceId: payment._id,
+        });
+        await CashBankTransaction.deleteMany({
+          referenceType: "LedgerPayment",
+          referenceId: payment._id,
+        });
+        await payment.deleteOne();
+      } else {
+        const linkedJournals = paymentJournals.filter(
+          (journal) => String(journal.referenceId) === String(payment._id),
+        );
+        for (const journal of linkedJournals) {
+          const debitTotal = journal.lines.reduce((sum, line) => sum + line.debit, 0);
+          const creditTotal = journal.lines.reduce((sum, line) => sum + line.credit, 0);
+          journal.lines = journal.lines.map((line) => ({
+            accountId: line.accountId,
+            debit: debitTotal > 0
+              ? Number((line.debit / debitTotal * remainingAmount).toFixed(2))
+              : 0,
+            credit: creditTotal > 0
+              ? Number((line.credit / creditTotal * remainingAmount).toFixed(2))
+              : 0,
+            description: line.description,
+          }));
+          await journal.save();
+        }
+        await CashBankTransaction.updateMany(
+          { referenceType: "LedgerPayment", referenceId: payment._id },
+          { $set: { amount: remainingAmount } },
+        );
+        payment.amount = remainingAmount;
+        payment.allocations = remainingAllocations;
+        await payment.save();
+      }
+    }
+
+    await Journal.deleteMany({ referenceType: "WashEntry", referenceId: item._id });
+    await CashBankTransaction.deleteMany({ referenceType: "WashEntry", referenceId: item._id });
+    await WashEntry.deleteOne({ _id: item._id });
+
+    return res.status(204).end();
+  } catch (error) {
+    return next(error);
   }
+}

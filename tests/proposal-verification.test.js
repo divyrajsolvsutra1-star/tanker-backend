@@ -45,7 +45,7 @@ async function api(path, { method = "GET", body, cookie } = {}) {
   });
   const text = await res.text();
   let json = null;
-  try { json = JSON.parse(text); } catch {}
+  try { json = JSON.parse(text); } catch { }
   return { status: res.status, headers: res.headers, data: json, raw: text };
 }
 
@@ -423,18 +423,39 @@ test("Tanker Wash Management System - Full Proposal Verification", async (t) => 
       );
     }
 
-    // Status flow: booked -> washing -> completed -> delivered
-    const steps = ["washing", "completed", "delivered"];
-    for (const nextStatus of steps) {
-      const resUpdate = await api(`/wash-entries/${washEntryImmediate._id}/status`, {
+      // Status flow: booked -> washing -> completed -> verify certificate -> delivered
+      for (const nextStatus of ["washing", "completed"]) {
+        const resUpdate = await api(`/wash-entries/${washEntryImmediate._id}/status`, {
+          method: "PATCH",
+          cookie: operatorCookie,
+          body: { status: nextStatus, note: `Moved to ${nextStatus}` }
+        });
+        assert.equal(resUpdate.status, 200, `Status update to ${nextStatus} failed: ${resUpdate.raw}`);
+        assert.equal(resUpdate.data.item.status, nextStatus);
+      }
+
+      const unverifiedDeliver = await api(`/wash-entries/${washEntryImmediate._id}/status`, {
         method: "PATCH",
-        cookie: operatorCookie,
-        body: { status: nextStatus, note: `Moved to ${nextStatus}` }
+        cookie: managerCookie,
+        body: { status: "delivered", note: "Attempt before certificate verification" },
       });
-      assert.equal(resUpdate.status, 200, `Status update to ${nextStatus} failed: ${resUpdate.raw}`);
-      assert.equal(resUpdate.data.item.status, nextStatus);
-    }
-  });
+      assert.equal(unverifiedDeliver.status, 409);
+
+      const resVerify = await api(`/wash-entries/${washEntryImmediate._id}/certificate-verification`, {
+        method: "PATCH",
+        cookie: managerCookie,
+        body: { answers: Array(11).fill("yes"), verify: true },
+      });
+      assert.equal(resVerify.status, 200, `Certificate verification failed: ${resVerify.raw}`);
+
+      const resDeliver = await api(`/wash-entries/${washEntryImmediate._id}/status`, {
+        method: "PATCH",
+        cookie: managerCookie,
+        body: { status: "delivered", note: "Moved to delivered" },
+      });
+      assert.equal(resDeliver.status, 200, `Status update to delivered failed: ${resDeliver.raw}`);
+      assert.equal(resDeliver.data.item.status, "delivered");
+    });
 
   await t.test("4.7 Customer Ledger & Payment Allocation", async () => {
     // Check initial ledger statement

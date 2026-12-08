@@ -37,10 +37,22 @@ async function postCustomerOpening(customer, amount, userId, isAdjustment = fals
   });
 }
 
+function normalizeCustomerCreditTerms(data, fallbackPaymentTerms) {
+  const paymentTerms = data.paymentTerms ?? fallbackPaymentTerms ?? "immediate";
+  if (paymentTerms === "immediate") {
+    return { ...data, paymentTerms, creditLimit: 0, creditPeriod: 0 };
+  }
+  if (paymentTerms === "15_days" || paymentTerms === "30_days") {
+    return { ...data, paymentTerms, creditPeriod: 0 };
+  }
+  return { ...data, paymentTerms };
+}
+
 export async function createCustomer(req, res, next) {
   try {
-    const customerData = { ...(req.body ?? {}) };
-    delete customerData.billingMode;
+    const rawData = { ...(req.body ?? {}) };
+    delete rawData.billingMode;
+    const customerData = normalizeCustomerCreditTerms(rawData);
     const gstNumber = String(customerData.gstNumber || "").trim().toUpperCase();
     const item = await Customer.create({
       ...customerData,
@@ -67,8 +79,13 @@ export async function updateCustomer(req, res, next) {
   try {
     const before = await Customer.findById(req.params.id).lean();
     if (!before) throw httpError(404, "Customer not found.");
-    const customerData = { ...(req.body ?? {}) };
-    delete customerData.billingMode;
+    const rawData = { ...(req.body ?? {}) };
+    delete rawData.billingMode;
+    const effectiveTerms = rawData.paymentTerms ?? before.paymentTerms ?? "immediate";
+    if (effectiveTerms === "immediate" && Number(rawData.creditLimit) > 0 && rawData.paymentTerms === undefined) {
+      throw httpError(409, "Cannot set a credit limit while payment terms are Immediate. Change Payment Terms to credit days first.");
+    }
+    const customerData = normalizeCustomerCreditTerms(rawData, before.paymentTerms);
     const gstNumber = String(customerData.gstNumber ?? before.gstNumber ?? "").trim().toUpperCase();
     const item = await Customer.findByIdAndUpdate(req.params.id, {
       ...customerData,

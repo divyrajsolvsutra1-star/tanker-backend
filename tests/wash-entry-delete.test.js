@@ -5,6 +5,7 @@ import {
   pickLeastBusyArea,
   planPaymentAdjustmentAfterWashEntryDelete,
   validateCertificateVerificationStatus,
+  validateDeliveryVerification,
   washAreaLoadMinutes,
 } from "../src/controllers/wash.controller.js";
 
@@ -18,6 +19,17 @@ test("certificate checklist starts with washing and verification requires comple
   assert.throws(
     () => validateCertificateVerificationStatus("booked", false),
     (error) => error.status === 409,
+  );
+});
+
+test("delivery requires cleaning certificate verification first", () => {
+  assert.doesNotThrow(() => validateDeliveryVerification("completed", null));
+  assert.throws(
+    () => validateDeliveryVerification("delivered", null),
+    (error) => error.status === 409,
+  );
+  assert.doesNotThrow(() =>
+    validateDeliveryVerification("delivered", { verifiedAt: new Date().toISOString() }),
   );
 });
 
