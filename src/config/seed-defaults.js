@@ -2,7 +2,23 @@ import { Account } from "../models/accounting.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { ExpenseCategory, DEFAULT_EXPENSE_CATEGORIES } from "../models/expense-category.model.js";
 
+let accountsSeedCache = { key: null, seededAt: 0 };
+let accountsSeedInFlight = null;
+
+export function resetDefaultAccountsCache() {
+  accountsSeedCache = { key: null, seededAt: 0 };
+}
+
 export async function ensureDefaultAccounts() {
+  const connectionKey = `${Account.db?.id ?? "default"}:${Account.db?.name ?? ""}`;
+  if (
+    accountsSeedCache.key === connectionKey
+    && Date.now() - accountsSeedCache.seededAt < 300_000
+  ) {
+    return;
+  }
+  if (accountsSeedInFlight) return accountsSeedInFlight;
+
   const seeds = [
     { code: "1001", name: "Cash", type: "asset" },
     { code: "1101", name: "Receivable", type: "asset" },
@@ -16,13 +32,34 @@ export async function ensureDefaultAccounts() {
     { code: "6101", name: "Salary Advances", type: "asset" },
   ];
 
-  for (const s of seeds) {
-    await Account.updateOne(
-      { code: s.code },
-      { $setOnInsert: { ...s, openingBalance: 0, active: true } },
-      { upsert: true }
-    );
-  }
+  accountsSeedInFlight = (async () => {
+    const existing = await Account.find({
+      code: { $in: seeds.map((s) => s.code) },
+    })
+      .select("code")
+      .lean();
+    const existingCodes = new Set(existing.map((doc) => doc.code));
+    const missing = seeds.filter((s) => !existingCodes.has(s.code));
+
+    if (missing.length > 0) {
+      await Account.bulkWrite(
+        missing.map((s) => ({
+          updateOne: {
+            filter: { code: s.code },
+            update: { $setOnInsert: { ...s, openingBalance: 0, active: true } },
+            upsert: true,
+          },
+        })),
+        { ordered: false }
+      );
+    }
+
+    accountsSeedCache = { key: connectionKey, seededAt: Date.now() };
+  })().finally(() => {
+    accountsSeedInFlight = null;
+  });
+
+  return accountsSeedInFlight;
 }
 
 export async function ensureDefaultWashTypes() {

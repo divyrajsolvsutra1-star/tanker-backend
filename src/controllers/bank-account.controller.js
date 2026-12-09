@@ -39,6 +39,11 @@ async function postBankOpening(bankAccount, amount, userId, isAdjustment = false
 }
 
 let syncInFlight = null;
+let lastSyncedAt = 0;
+
+export function invalidateBankOpeningSync() {
+  lastSyncedAt = 0;
+}
 
 /**
  * Idempotent reconciliation helper for pre-existing bank accounts created before
@@ -46,11 +51,15 @@ let syncInFlight = null;
  * 1201 Bank matches BankAccount opening balances when 1201 has no manual opening.
  */
 export async function syncMissingBankOpeningJournals() {
+  if (Date.now() - lastSyncedAt < 60_000) return;
   if (syncInFlight) return syncInFlight;
   syncInFlight = (async () => {
     await ensureDefaultAccounts();
     const bankControl = await Account.findOne({ code: "1201" }).lean();
-    if (!bankControl || Number(bankControl.openingBalance || 0) !== 0) return;
+    if (!bankControl || Number(bankControl.openingBalance || 0) !== 0) {
+      lastSyncedAt = Date.now();
+      return;
+    }
 
     const [accounts, openingJournals] = await Promise.all([
       BankAccount.find({ openingBalance: { $ne: 0 } }).lean(),
@@ -64,6 +73,7 @@ export async function syncMissingBankOpeningJournals() {
       if (!opening) continue;
       await postBankOpening(account, opening, account.createdBy, false, account.createdAt || new Date());
     }
+    lastSyncedAt = Date.now();
   })().finally(() => {
     syncInFlight = null;
   });
@@ -82,15 +92,18 @@ export async function createBankAccount(req, res, next) {
       openingBalance,
       createdBy: req.auth?._id,
     });
-    await AuditLog.create({
-      userId: req.auth?._id,
-      action: "create",
-      entityType: "BankAccount",
-      entityId: item._id,
-      changes: item.toObject(),
-      ipAddress: req.ip,
-    });
-    await postBankOpening(item, openingBalance, req.auth?._id);
+    await Promise.all([
+      AuditLog.create({
+        userId: req.auth?._id,
+        action: "create",
+        entityType: "BankAccount",
+        entityId: item._id,
+        changes: item.toObject(),
+        ipAddress: req.ip,
+      }),
+      postBankOpening(item, openingBalance, req.auth?._id),
+    ]);
+    invalidateBankOpeningSync();
     res.status(201).json({ item });
   } catch (error) {
     if (error?.code === 11000) return next(httpError(409, "A duplicate record already exists."));
@@ -111,18 +124,19 @@ export async function updateBankAccount(req, res, next) {
       body,
       { new: true, runValidators: true },
     );
-    await AuditLog.create({
-      userId: req.auth?._id,
-      action: "update",
-      entityType: "BankAccount",
-      entityId: item._id,
-      changes: { before, after: item.toObject() },
-      ipAddress: req.ip,
-    });
     const delta = (Number(item.openingBalance) || 0) - (Number(before.openingBalance) || 0);
-    if (delta !== 0) {
-      await postBankOpening(item, delta, req.auth?._id, true);
-    }
+    await Promise.all([
+      AuditLog.create({
+        userId: req.auth?._id,
+        action: "update",
+        entityType: "BankAccount",
+        entityId: item._id,
+        changes: { before, after: item.toObject() },
+        ipAddress: req.ip,
+      }),
+      delta !== 0 ? postBankOpening(item, delta, req.auth?._id, true) : Promise.resolve(),
+    ]);
+    if (delta !== 0) invalidateBankOpeningSync();
     res.json({ item });
   } catch (error) {
     next(error);
@@ -156,16 +170,19 @@ export async function removeBankAccount(req, res, next) {
       );
     }
 
-    await Journal.deleteMany({ referenceType: "BankOpening", referenceId: item._id });
-    await BankAccount.deleteOne({ _id: item._id });
-    await AuditLog.create({
-      userId: req.auth?._id,
-      action: "delete",
-      entityType: "BankAccount",
-      entityId: item._id,
-      changes: item.toObject(),
-      ipAddress: req.ip,
-    });
+    await Promise.all([
+      Journal.deleteMany({ referenceType: "BankOpening", referenceId: item._id }),
+      BankAccount.deleteOne({ _id: item._id }),
+      AuditLog.create({
+        userId: req.auth?._id,
+        action: "delete",
+        entityType: "BankAccount",
+        entityId: item._id,
+        changes: item.toObject(),
+        ipAddress: req.ip,
+      }),
+    ]);
+    invalidateBankOpeningSync();
     res.status(204).end();
   } catch (error) {
     next(error);

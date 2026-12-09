@@ -10,10 +10,15 @@ function httpError(status, message) { return Object.assign(new Error(message), {
 
 async function postExpenseJournal({ req, expense, narration }) {
   await ensureDefaultAccounts();
-  const expenseAccount = await Account.findOne({ code: "5001" });
-  const cashOrBankAccount = await Account.findOne({ code: expense.paymentMode === "cash" ? "1001" : "1201" });
+  const cashOrBankCode = expense.paymentMode === "cash" ? "1001" : "1201";
+  const [accounts, voucherNumber] = await Promise.all([
+    Account.find({ code: { $in: ["5001", cashOrBankCode] } }).select("code _id").lean(),
+    nextSequentialCode(Journal, "voucherNumber", `JV-${new Date().getFullYear()}`, 6),
+  ]);
+  const accountByCode = new Map(accounts.map((acc) => [acc.code, acc]));
+  const expenseAccount = accountByCode.get("5001");
+  const cashOrBankAccount = accountByCode.get(cashOrBankCode);
   if (!expenseAccount || !cashOrBankAccount) throw httpError(500, "Required accounting accounts are unavailable.");
-  const voucherNumber = await nextSequentialCode(Journal, "voucherNumber", `JV-${new Date().getFullYear()}`, 6);
   return Journal.create({
     voucherNumber,
     voucherType: "journal",
@@ -93,18 +98,20 @@ export async function createExpense(req, res, next) {
     });
 
     const narration = `${expense.category} expense`;
-    await postExpenseJournal({ req, expense, narration });
-    await CashBankTransaction.create({
-      type: expense.paymentMode === "cash" ? "cash_out" : expense.paymentMode === "upi" ? "upi_out" : "bank_out",
-      amount: expense.amount,
-      transactionDate: expense.expenseDate,
-      description: narration,
-      fromAccountId: expense.paymentMode === "cash" ? undefined : expense.accountId,
-      referenceType: "Expense",
-      referenceId: expense._id,
-      createdBy: req.auth?._id,
-    });
-    await AuditLog.create({ userId: req.auth?._id, action: "create", entityType: "Expense", entityId: expense._id, changes: expense.toObject(), ipAddress: req.ip });
+    await Promise.all([
+      postExpenseJournal({ req, expense, narration }),
+      CashBankTransaction.create({
+        type: expense.paymentMode === "cash" ? "cash_out" : expense.paymentMode === "upi" ? "upi_out" : "bank_out",
+        amount: expense.amount,
+        transactionDate: expense.expenseDate,
+        description: narration,
+        fromAccountId: expense.paymentMode === "cash" ? undefined : expense.accountId,
+        referenceType: "Expense",
+        referenceId: expense._id,
+        createdBy: req.auth?._id,
+      }),
+      AuditLog.create({ userId: req.auth?._id, action: "create", entityType: "Expense", entityId: expense._id, changes: expense.toObject(), ipAddress: req.ip }),
+    ]);
 
     res.status(201).json({ item: expense });
   } catch (error) { next(error); }

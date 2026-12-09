@@ -84,6 +84,72 @@ export function calculateCustomerCreditPosition(creditLimit, creditUsed, additio
     }
 
     /**
+     * Resolves exact paid vs outstanding amounts for each credit wash entry:
+     * applies explicit bill allocations first, then consumes any unallocated
+     * payment receipts against pre-system opening dues first and remaining
+     * credit wash entries in chronological (FIFO) order.
+     */
+    export function resolveCreditEntriesWithPayments({ openingBalance = 0, entries = [], payments = [] }) {
+      const nonCancelledEntries = entries.filter((entry) => entry.status !== "cancelled");
+      const activePayments = (payments || []).filter((p) => p.status !== "cancelled");
+
+      const directAllocatedByEntry = new Map();
+      let unallocatedPool = 0;
+
+      for (const payment of activePayments) {
+        const allocations = payment.allocations || [];
+        let allocatedSum = 0;
+        for (const allocation of allocations) {
+          const amt = Number(allocation.amount) || 0;
+          if (amt <= 0) continue;
+          allocatedSum += amt;
+          const entryId = String(allocation.washEntryId || "");
+          if (entryId) {
+            directAllocatedByEntry.set(entryId, (directAllocatedByEntry.get(entryId) || 0) + amt);
+          }
+        }
+        const unalloc = payment.unallocatedAmount !== undefined
+          ? Math.max(0, Number(payment.unallocatedAmount) || 0)
+          : Math.max(0, (Number(payment.amount) || 0) - allocatedSum);
+        unallocatedPool += unalloc;
+      }
+
+      const openingDue = Math.max(0, Number(openingBalance) || 0);
+      let fifoRemaining = Math.max(0, unallocatedPool - openingDue);
+
+      const orderedEntries = nonCancelledEntries
+        .map((entry, index) => ({
+          entry,
+          index,
+          time: entry.entryDate ? new Date(entry.entryDate).getTime() : 0,
+        }))
+        .sort((a, b) => (a.time - b.time) || (a.index - b.index));
+
+      const statusByEntryId = new Map();
+      for (const { entry } of orderedEntries) {
+        const id = String(entry._id || "");
+        const totalAmount = washEntryTotal(entry);
+        const directAllocated = Math.min(totalAmount, directAllocatedByEntry.get(id) || 0);
+        const afterDirect = Math.max(0, totalAmount - directAllocated);
+        const fifoAllocated = fifoRemaining > 0 && afterDirect > 0
+          ? Math.min(afterDirect, fifoRemaining)
+          : 0;
+        fifoRemaining = Math.max(0, fifoRemaining - fifoAllocated);
+        const allocatedAmount = Math.min(totalAmount, directAllocated + fifoAllocated);
+        const outstanding = Math.max(0, totalAmount - allocatedAmount);
+        statusByEntryId.set(id, {
+          totalAmount,
+          directAllocated,
+          fifoAllocated,
+          allocatedAmount,
+          outstanding,
+        });
+      }
+
+      return statusByEntryId;
+    }
+
+    /**
      * Real outstanding balance for a customer: opening balance + unpaid CREDIT wash
      * entries - payments received (allocated + unallocated/advance). Immediate
      * (cash/UPI/bank) entries are settled at the counter and never create a

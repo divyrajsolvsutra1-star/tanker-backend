@@ -2,6 +2,7 @@ import { Account, Journal } from "../models/accounting.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
+import { resolveCreditEntriesWithPayments } from "../utils/customer-outstanding.js";
 import { Employee } from "../models/employee.model.js";
 import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
@@ -255,28 +256,44 @@ export async function getOverdueReport(req, res, next) {
       status: { $ne: "cancelled" },
       dueDate: { $lt: asOf },
     })
-      .populate("customerId", "name mobileNumber creditLimit creditPeriod")
+      .populate("customerId", "name mobileNumber creditLimit creditPeriod openingBalance")
       .populate("vehicleId", "vehicleNumber")
       .sort({ dueDate: 1 })
       .lean();
 
-    const entryIds = overdueEntries.map((e) => e._id);
-    const allocations = entryIds.length
-      ? await LedgerPayment.aggregate([
-          { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": { $in: entryIds } } },
-          { $unwind: "$allocations" },
-          { $match: { "allocations.washEntryId": { $in: entryIds } } },
-          { $group: { _id: "$allocations.washEntryId", total: { $sum: "$allocations.amount" } } },
-        ])
-      : [];
-    const allocatedByEntry = Object.fromEntries(allocations.map((r) => [String(r._id), r.total]));
+    const overdueCustIds = [...new Set(overdueEntries.map((e) => String(e.customerId?._id ?? e.customerId)).filter(Boolean))];
+    const [custEntriesAll, custPaymentsAll] = overdueCustIds.length
+      ? await Promise.all([
+        WashEntry.find({
+          customerId: { $in: overdueCustIds },
+          paymentType: "credit",
+          status: { $ne: "cancelled" },
+        }).select("_id customerId entryDate savedRate totalAmount status").lean(),
+        LedgerPayment.find({
+          customerId: { $in: overdueCustIds },
+          status: { $ne: "cancelled" },
+        }).select("customerId amount allocations unallocatedAmount status").lean(),
+      ])
+      : [[], []];
+    const resolvedByCustomer = new Map();
+    for (const custId of overdueCustIds) {
+      const sample = overdueEntries.find((e) => String(e.customerId?._id ?? e.customerId) === custId);
+      const opening = Number(sample?.customerId?.openingBalance || 0);
+      resolvedByCustomer.set(
+        custId,
+        resolveCreditEntriesWithPayments({
+          openingBalance: opening,
+          entries: custEntriesAll.filter((e) => String(e.customerId) === custId),
+          payments: custPaymentsAll.filter((p) => String(p.customerId) === custId),
+        }),
+      );
+    }
 
     const byCustomer = new Map();
     for (const entry of overdueEntries) {
-      const outstanding = washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0);
-      if (outstanding <= 0.001) continue;
-
       const key = String(entry.customerId?._id ?? entry.customerId);
+      const outstanding = resolvedByCustomer.get(key)?.get(String(entry._id))?.outstanding ?? washEntryTotal(entry);
+      if (outstanding <= 0.001) continue;
       const bucket = byCustomer.get(key) || {
         customerName: entry.customerId?.name || "-",
         mobileNumber: entry.customerId?.mobileNumber || "-",

@@ -16,6 +16,36 @@ export function findDuplicatePaymentAllocationId(allocations) {
   return null;
 }
 
+function roundCurrency(amount) {
+  return Math.round((Number(amount) + Number.EPSILON) * 100) / 100;
+}
+
+function buildWashTaxFields(entry) {
+  const totalAmount = washEntryTotal(entry);
+  const rawSaved = Number(entry?.savedRate);
+  const rawGst = Number(entry?.gstAmount);
+  const washAmount = Number.isFinite(rawSaved) && rawSaved >= 0
+    ? roundCurrency(rawSaved)
+    : roundCurrency(Math.max(0, totalAmount - (Number.isFinite(rawGst) && rawGst > 0 ? rawGst : 0)));
+  const inferredGst = entry?.billingMode === "gst" || (totalAmount > washAmount)
+    ? roundCurrency(Math.max(0, totalAmount - washAmount))
+    : 0;
+  const gstAmount = Number.isFinite(rawGst) && rawGst > 0
+    ? roundCurrency(rawGst)
+    : inferredGst;
+  const isGst = entry?.billingMode === "gst" || gstAmount > 0;
+  return {
+    billingMode: isGst ? "gst" : "non_gst",
+    washAmount,
+    gstRate: Number(entry?.gstRate) || 0,
+    gstAmount,
+    cgstAmount: Number(entry?.cgstAmount) || 0,
+    sgstAmount: Number(entry?.sgstAmount) || 0,
+    igstAmount: Number(entry?.igstAmount) || 0,
+    totalAmount,
+  };
+}
+
 export function buildCustomerLedgerLines({
   openingBalance = 0,
   openingDate,
@@ -27,16 +57,20 @@ export function buildCustomerLedgerLines({
     creditEntries.filter((entry) => entry._id).map((entry) => [String(entry._id), entry]),
   );
   const events = [
-    ...creditEntries.map((entry) => ({
-      date: entry.entryDate,
-      type: "Wash Charge",
-      reference: entry.entryNumber,
-      debit: washEntryTotal(entry),
-      credit: 0,
-      vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
-      washTypeName: relationLabel(entry.washTypeId, "name"),
-      ...(entry._id ? { washEntryId: String(entry._id) } : {}),
-    })),
+    ...creditEntries.map((entry) => {
+      const tax = buildWashTaxFields(entry);
+      return {
+        date: entry.entryDate,
+        type: "Wash Charge",
+        reference: entry.entryNumber,
+        debit: tax.totalAmount,
+        credit: 0,
+        ...tax,
+        vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
+        washTypeName: relationLabel(entry.washTypeId, "name"),
+        ...(entry._id ? { washEntryId: String(entry._id) } : {}),
+      };
+    }),
     ...payments.flatMap((payment) => {
       const method = String(payment.paymentMethod || "").toLowerCase();
       const bankAccount = payment.bankAccountId && typeof payment.bankAccountId === "object"
@@ -83,17 +117,21 @@ export function buildCustomerLedgerLines({
         },
       ];
     }),
-    ...immediateEntries.map((entry) => ({
-      date: entry.entryDate,
-      type: "Immediate Wash (Paid at Counter)",
-      reference: entry.entryNumber,
-      debit: 0,
-      credit: 0,
-      settled: washEntryTotal(entry),
-      vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
-      washTypeName: relationLabel(entry.washTypeId, "name"),
-      ...(entry._id ? { washEntryId: String(entry._id) } : {}),
-    })),
+    ...immediateEntries.map((entry) => {
+      const tax = buildWashTaxFields(entry);
+      return {
+        date: entry.entryDate,
+        type: "Immediate Wash (Paid at Counter)",
+        reference: entry.entryNumber,
+        debit: 0,
+        credit: 0,
+        settled: tax.totalAmount,
+        ...tax,
+        vehicleNumber: relationLabel(entry.vehicleId, "vehicleNumber"),
+        washTypeName: relationLabel(entry.washTypeId, "name"),
+        ...(entry._id ? { washEntryId: String(entry._id) } : {}),
+      };
+    }),
   ];
   const opening = Number(openingBalance);
   const timeline = [

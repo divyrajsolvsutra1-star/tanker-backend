@@ -8,7 +8,7 @@ import { BankAccount } from "../models/bank-account.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { Account, Journal } from "../models/accounting.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
-import { calculateTrackedCreditUsage } from "../utils/customer-outstanding.js";
+import { calculateTrackedCreditUsage, resolveCreditEntriesWithPayments } from "../utils/customer-outstanding.js";
 import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
 const DASHBOARD_PERIODS = ["today", "last30", "month", "year", "all", "custom"];
@@ -352,57 +352,69 @@ export async function getDashboard(req, res, next) {
       expenses: expenseTrendByKey[key] || 0,
     }));
 
-            const creditCustomers = customers.filter((c) => Number(c.creditLimit) > 0 && c.paymentTerms !== "immediate");
-            const creditCustIds = creditCustomers.map((c) => c._id);
-            const [creditCustomerEntries, creditCustomerPayments, overdueEntries] = await Promise.all([
-              creditCustIds.length
-                ? WashEntry.find({
-                  customerId: { $in: creditCustIds },
-                  paymentType: "credit",
-                  status: { $ne: "cancelled" },
-          }).select("customerId _id savedRate totalAmount status creditSnapshot.usageTracked").lean()
+    const creditCustomers = customers.filter((c) => Number(c.creditLimit) > 0 && c.paymentTerms !== "immediate");
+    const creditCustIds = creditCustomers.map((c) => c._id);
+    const [creditCustomerEntries, creditCustomerPayments, overdueEntries] = await Promise.all([
+      creditCustIds.length
+        ? WashEntry.find({
+          customerId: { $in: creditCustIds },
+          paymentType: "credit",
+          status: { $ne: "cancelled" },
+        }).select("customerId _id savedRate totalAmount status creditSnapshot.usageTracked").lean()
         : Promise.resolve([]),
-    creditCustIds.length
-      ? LedgerPayment.find({
-        customerId: { $in: creditCustIds },
+      creditCustIds.length
+        ? LedgerPayment.find({
+          customerId: { $in: creditCustIds },
+          status: { $ne: "cancelled" },
+        }).select("customerId amount allocations unallocatedAmount status").lean()
+        : Promise.resolve([]),
+      WashEntry.find({
+        paymentType: "credit",
         status: { $ne: "cancelled" },
-      }).select("customerId amount allocations unallocatedAmount status").lean()
-      : Promise.resolve([]),
-    WashEntry.find({
-      paymentType: "credit",
-      status: { $ne: "cancelled" },
-      dueDate: { $lt: end },
-    }).populate("customerId", "name").lean(),
+        dueDate: { $lt: end },
+      }).populate("customerId", "name openingBalance").lean(),
     ]);
-  const overdueEntryIds = overdueEntries.map((e) => e._id);
-  const overdueAllocations = await LedgerPayment.aggregate([
-    { $match: { status: { $ne: "cancelled" }, "allocations.washEntryId": { $in: overdueEntryIds } } },
-    { $unwind: "$allocations" },
-    { $match: { "allocations.washEntryId": { $in: overdueEntryIds } } },
-    { $group: { _id: "$allocations.washEntryId", total: { $sum: "$allocations.amount" } } },
-  ]);
-  const allocatedByEntry = Object.fromEntries(overdueAllocations.map((r) => [String(r._id), r.total]));
-  const unpaidOverdueEntries = overdueEntries.filter(
-    (entry) => washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0) > 0.001,
-  );
+    const overdueCustIds = [...new Set(overdueEntries.map((e) => String(e.customerId?._id || e.customerId)).filter(Boolean))];
+    const [allOverdueCustEntries, allOverdueCustPayments] = overdueCustIds.length
+      ? await Promise.all([
+        WashEntry.find({
+          customerId: { $in: overdueCustIds },
+          paymentType: "credit",
+          status: { $ne: "cancelled" },
+  }).select("_id customerId entryDate savedRate totalAmount status").lean(),
+    LedgerPayment.find({
+      customerId: { $in: overdueCustIds },
+      status: { $ne: "cancelled" },
+    }).select("customerId amount allocations unallocatedAmount status").lean(),
+    ])
+    : [[], []];
+  const resolvedOverdueByCustomer = new Map();
+  for (const custId of overdueCustIds) {
+    const custEntries = allOverdueCustEntries.filter((e) => String(e.customerId) === custId);
+    const custPayments = allOverdueCustPayments.filter((p) => String(p.customerId) === custId);
+    const opening = Number(allCustomers.find((c) => String(c._id) === custId)?.openingBalance || 0);
+    resolvedOverdueByCustomer.set(custId, resolveCreditEntriesWithPayments({ openingBalance: opening, entries: custEntries, payments: custPayments }));
+  }
   const alerts = [];
-    for (const customer of creditCustomers) {
-      const custId = String(customer._id);
-      const custEntries = creditCustomerEntries.filter((e) => String(e.customerId) === custId);
-      const custPayments = creditCustomerPayments.filter((p) => String(p.customerId) === custId);
-      const creditUsed = calculateTrackedCreditUsage(custEntries, custPayments, customer.openingBalance);
-      if (creditUsed > Number(customer.creditLimit)) {
-        alerts.push({ type: "credit_exceeded", customerId: customer._id, customerName: customer.name, message: `${customer.name} has exceeded its credit limit usage (₹${creditUsed.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
-      } else if (creditUsed >= Number(customer.creditLimit) * 0.8) {
-        alerts.push({ type: "credit_approaching", customerId: customer._id, customerName: customer.name, message: `${customer.name} has used ₹${creditUsed.toLocaleString("en-IN")} of its ₹${Number(customer.creditLimit).toLocaleString("en-IN")} credit limit.` });
-      }
+  for (const customer of creditCustomers) {
+    const custId = String(customer._id);
+    const custEntries = creditCustomerEntries.filter((e) => String(e.customerId) === custId);
+    const custPayments = creditCustomerPayments.filter((p) => String(p.customerId) === custId);
+    const creditUsed = calculateTrackedCreditUsage(custEntries, custPayments, customer.openingBalance);
+    if (creditUsed > Number(customer.creditLimit)) {
+      alerts.push({ type: "credit_exceeded", customerId: customer._id, customerName: customer.name, message: `${customer.name} has exceeded its credit limit usage (₹${creditUsed.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
+    } else if (creditUsed >= Number(customer.creditLimit) * 0.8) {
+      alerts.push({ type: "credit_approaching", customerId: customer._id, customerName: customer.name, message: `${customer.name} has used ₹${creditUsed.toLocaleString("en-IN")} of its ₹${Number(customer.creditLimit).toLocaleString("en-IN")} credit limit.` });
     }
-    const overdueByCustomer = new Map();
-    for (const entry of unpaidOverdueEntries) {
+  }
+  const overdueByCustomer = new Map();
+    for (const entry of overdueEntries) {
       const key = String(entry.customerId?._id || entry.customerId);
+      const rem = resolvedOverdueByCustomer.get(key)?.get(String(entry._id))?.outstanding ?? washEntryTotal(entry);
+      if (rem <= 0.001) continue;
       const existing = overdueByCustomer.get(key) || { customerName: entry.customerId?.name || "Customer", count: 0, amount: 0 };
       existing.count += 1;
-      existing.amount += washEntryTotal(entry) - (allocatedByEntry[String(entry._id)] || 0);
+      existing.amount += rem;
       overdueByCustomer.set(key, existing);
     }
     for (const [customerId, info] of overdueByCustomer.entries()) {

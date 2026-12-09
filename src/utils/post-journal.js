@@ -28,9 +28,13 @@ export async function postJournal({
   date,
   userId,
 }) {
+  const uniqueCodes = [...new Set(lines.map((line) => line.accountCode))];
+  const accounts = await Account.find({ code: { $in: uniqueCodes } }).select("code _id").lean();
+  const accountByCode = new Map(accounts.map((acc) => [acc.code, acc]));
+
   const populated = [];
   for (const line of lines) {
-    const account = await Account.findOne({ code: line.accountCode });
+    const account = accountByCode.get(line.accountCode);
     if (!account) throw httpError(400, `Accounting account ${line.accountCode} is missing.`);
     populated.push({
       accountId: account._id,
