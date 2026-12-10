@@ -51,8 +51,15 @@ export function isAllowedOrigin(origin) {
     return true;
   }
 
-  // Local development on either protocol and any port.
+  // Local development on localhost or private LAN IPs (for phone testing over Wi-Fi).
   if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1") {
+    return true;
+  }
+  if (
+    env.nodeEnv !== "production" &&
+    protocol === "http:" &&
+    /^(192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/.test(hostname)
+  ) {
     return true;
   }
 

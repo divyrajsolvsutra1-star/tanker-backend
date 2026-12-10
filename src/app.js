@@ -29,6 +29,7 @@ app.use(
       callback(null, false);
     },
     credentials: true,
+    allowedHeaders: ["Content-Type", "Authorization"],
   }),
 );
 // A receipt shared over WhatsApp arrives as a base64 PDF, which needs more

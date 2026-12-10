@@ -74,6 +74,7 @@ async function createSession(user, res) {
     user: publicUser(user),
     permissions: await effectivePermissions(user),
     expiresAt: expiresAt.toISOString(),
+    token,
   };
 }
 

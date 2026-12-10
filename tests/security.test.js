@@ -7,7 +7,8 @@ import {
   validatePassword,
   verifyPassword,
 } from "../src/utils/security.js";
-import { getViewScope, hasPermission } from "../src/middleware/auth.js";
+import { getViewScope, hasPermission, requireAuth } from "../src/middleware/auth.js";
+import { AuthSession } from "../src/models/auth-session.model.js";
 import { normalizePermissions } from "../src/controllers/roles.controller.js";
 import { RolePermission } from "../src/models/role-permission.model.js";
 import { resolveSalaryEmployeeId } from "../src/controllers/finance.controller.js";
@@ -105,4 +106,51 @@ test("role permission updates migrate legacy view actions and reject unknown mod
     () => normalizePermissions({ dashboard: ["read"] }),
     { status: 400 },
   );
+});
+
+test("requireAuth accepts Authorization Bearer tokens when third-party cookies are blocked", async () => {
+  const originalFindOne = AuthSession.findOne;
+  let queriedHash = null;
+  AuthSession.findOne = ({ tokenHash }) => {
+    queriedHash = tokenHash;
+    return {
+      populate: async () => ({
+        _id: "session-1",
+        userId: {
+          status: "active",
+          role: "owner_admin",
+          mustChangePassword: false,
+          toObject: () => ({
+            _id: "user-1",
+            displayName: "Owner",
+            email: "owner@example.com",
+            role: "owner_admin",
+            mustChangePassword: false,
+          }),
+        },
+      }),
+    };
+  };
+
+  try {
+    const token = "mobile-opaque-session-token";
+    const req = {
+      headers: { authorization: `Bearer ${token}` },
+      method: "GET",
+      originalUrl: "/api/auth/me",
+    };
+    const res = {
+      statusCode: 200,
+      append() { },
+      status(code) { this.statusCode = code; return this; },
+      json() { return this; },
+    };
+    let nextCalled = false;
+    await requireAuth(req, res, () => { nextCalled = true; });
+    assert.equal(nextCalled, true);
+    assert.equal(queriedHash, hashToken(token));
+    assert.equal(req.auth?.email, "owner@example.com");
+  } finally {
+    AuthSession.findOne = originalFindOne;
+  }
 });
