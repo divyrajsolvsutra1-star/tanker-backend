@@ -47,6 +47,7 @@ const rolePermissions = {
     washStatuses: ["view_global", "update"],
     receipts: ["view_global"],
     employees: ["view_global"],
+    adjustmentPayments: ["view_global", "create"],
     reports: ["view_global"],
   },
   entry_operator: {
@@ -65,6 +66,7 @@ const rolePermissions = {
     expenses: ["view_global", "create"],
     employees: ["view_global", "create"],
     salary: ["view_global", "create"],
+    adjustmentPayments: ["view_global", "create"],
     accounting: ["view_global"],
     reports: ["view_global", "export"],
   },

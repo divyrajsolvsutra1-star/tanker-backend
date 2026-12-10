@@ -4,9 +4,11 @@ import { LedgerPayment } from "../models/ledger-payment.model.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { Expense } from "../models/expense.model.js";
 import { SalaryTransaction } from "../models/salary.model.js";
+import { AdjustmentPayment } from "../models/adjustment-payment.model.js";
 import { Customer } from "../models/customer.model.js";
 import { Employee } from "../models/employee.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
+import { summarizeEmployeeSalaryWithAdjustments } from "../utils/salary-adjustments.js";
 import { syncMissingBankOpeningJournals } from "./bank-account.controller.js";
 
 function httpError(status, message) { return Object.assign(new Error(message), { status }); }
@@ -392,23 +394,26 @@ export async function getSalaryReport(req, res, next) {
   try {
     const month = req.query.month || new Date().toISOString().slice(0, 7);
 
-    const [employees, transactions] = await Promise.all([
+    const [employees, transactions, adjustments] = await Promise.all([
       Employee.find({ status: "active" }).lean(),
-      SalaryTransaction.find({ month }).lean()
+      SalaryTransaction.find({ month }).lean(),
+      AdjustmentPayment.find({ category: "employee", month, status: { $ne: "cancelled" } }).lean(),
     ]);
 
     const lines = employees.map((employee) => {
       const tx = transactions.filter((t) => String(t.employeeId) === String(employee._id));
-      const advances = tx.filter((t) => t.type === "advance").reduce((sum, t) => sum + t.amount, 0);
-      const paid = tx.filter((t) => t.type === "salary").reduce((sum, t) => sum + t.amount, 0);
+      const empAdjs = adjustments.filter((a) => String(a.employeeId) === String(employee._id));
+      const summary = summarizeEmployeeSalaryWithAdjustments(employee.monthlySalary, tx, empAdjs);
       return {
         employeeCode: employee._id,
         employeeName: employee.name,
         mobileNumber: employee.mobileNumber,
-        monthlySalary: employee.monthlySalary,
-        advances,
-        paid,
-        remaining: Math.max(0, employee.monthlySalary - advances - paid)
+        monthlySalary: summary.monthlySalary,
+        advances: summary.advances,
+        paid: summary.paid,
+        additions: summary.additions,
+        deductions: summary.deductions,
+        remaining: summary.remaining,
       };
     });
 
@@ -416,6 +421,8 @@ export async function getSalaryReport(req, res, next) {
       monthlySalary: lines.reduce((sum, line) => sum + line.monthlySalary, 0),
       advances: lines.reduce((sum, line) => sum + line.advances, 0),
       paid: lines.reduce((sum, line) => sum + line.paid, 0),
+      additions: lines.reduce((sum, line) => sum + line.additions, 0),
+      deductions: lines.reduce((sum, line) => sum + line.deductions, 0),
       remaining: lines.reduce((sum, line) => sum + line.remaining, 0)
     };
 
@@ -526,103 +533,116 @@ export async function getWashTypeWiseReport(req, res, next) {
   } catch (error) { next(error); }
 }
 
-export function buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments) {
-  const byCustomer = new Map(customers.map((customer) => [
-    String(customer._id),
-    {
-      customerId: String(customer._id),
-      customerName: customer.name,
-      count: 0,
-      turnover: 0,
-      paid: 0,
-      outstanding: Number(customer.openingBalance) || 0,
-    },
-  ]));
+  export function buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments, allAdjustments = []) {
+    const byCustomer = new Map(customers.map((customer) => [
+      String(customer._id),
+      {
+        customerId: String(customer._id),
+        customerName: customer.name,
+        count: 0,
+        turnover: 0,
+        paid: 0,
+        outstanding: Number(customer.openingBalance) || 0,
+      },
+    ]));
 
-  for (const entry of entries) {
-    const row = byCustomer.get(String(entry.customerId));
-    if (!row) continue;
-    row.count += 1;
-    row.turnover += washEntryTotal(entry);
-  }
-  for (const payment of periodPayments) {
-    const row = byCustomer.get(String(payment.customerId));
-    if (row) row.paid += Number(payment.amount) || 0;
-  }
-  for (const entry of creditEntries) {
-    const row = byCustomer.get(String(entry.customerId));
-    if (row) row.outstanding += washEntryTotal(entry);
-  }
-  for (const payment of allPayments) {
-    const row = byCustomer.get(String(payment.customerId));
-    if (row) row.outstanding -= Number(payment.amount) || 0;
+    for (const entry of entries) {
+      const row = byCustomer.get(String(entry.customerId));
+      if (!row) continue;
+      row.count += 1;
+      row.turnover += washEntryTotal(entry);
+    }
+    for (const payment of periodPayments) {
+      const row = byCustomer.get(String(payment.customerId));
+      if (row) row.paid += Number(payment.amount) || 0;
+    }
+    for (const entry of creditEntries) {
+      const row = byCustomer.get(String(entry.customerId));
+      if (row) row.outstanding += washEntryTotal(entry);
+    }
+    for (const payment of allPayments) {
+      const row = byCustomer.get(String(payment.customerId));
+      if (row) row.outstanding -= Number(payment.amount) || 0;
+    }
+    for (const adj of allAdjustments || []) {
+      if (adj.status === "cancelled" || adj.category !== "customer") continue;
+      const row = byCustomer.get(String(adj.customerId));
+      if (!row) continue;
+      const amt = Number(adj.amount) || 0;
+      if (adj.direction === "debit") row.outstanding += amt;
+      else if (adj.direction === "credit") row.outstanding -= amt;
+    }
+
+    return [...byCustomer.values()]
+      .map((row) => ({ ...row }))
+      .sort((a, b) => b.outstanding - a.outstanding);
   }
 
-  return [...byCustomer.values()]
-    .map((row) => ({ ...row }))
-    .sort((a, b) => b.outstanding - a.outstanding);
-}
-
-export async function getCustomerWiseReport(req, res, next) {
-  try {
-    const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
-    const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
-    const periodEntryFilter = {
-      status: { $ne: "cancelled" },
-      ...((fromDate || toDate) && {
-        entryDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
-      }),
-    };
-    const periodPaymentFilter = {
-      status: { $ne: "cancelled" },
-      ...((fromDate || toDate) && {
-        paymentDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
-      }),
-    };
-
-    const customers = await Customer.find().lean();
-    const customerIds = customers.map((customer) => customer._id);
-    const statusById = new Map(customers.map((c) => [String(c._id), c.status]));
-    const [entries, periodPayments, creditEntries, allPayments] = await Promise.all([
-      WashEntry.find({ ...periodEntryFilter, customerId: { $in: customerIds } }).lean(),
-      LedgerPayment.find({ ...periodPaymentFilter, customerId: { $in: customerIds } }).lean(),
-      WashEntry.find({
-        customerId: { $in: customerIds },
-        paymentType: "credit",
+  export async function getCustomerWiseReport(req, res, next) {
+    try {
+      const fromDate = req.query.from ? new Date(`${req.query.from}T00:00:00.000Z`) : null;
+      const toDate = req.query.to ? new Date(`${req.query.to}T23:59:59.999Z`) : null;
+      const periodEntryFilter = {
         status: { $ne: "cancelled" },
-      }).lean(),
-      LedgerPayment.find({
-        customerId: { $in: customerIds },
+        ...((fromDate || toDate) && {
+          entryDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
+        }),
+      };
+      const periodPaymentFilter = {
         status: { $ne: "cancelled" },
-      }).lean(),
-    ]);
+        ...((fromDate || toDate) && {
+          paymentDate: { ...(fromDate && { $gte: fromDate }), ...(toDate && { $lte: toDate }) },
+        }),
+      };
 
-    const customerMap = new Map(customers.map((c) => [String(c._id), c]));
-    const byCustomer = buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments)
-      .filter((row) =>
-        statusById.get(row.customerId) === "active"
-        || row.count > 0
-        || row.paid > 0
-        || Math.abs(row.outstanding) > 0.001,
-      )
-      .map((row) => ({
-        ...row,
-        openingBalance: Number(customerMap.get(row.customerId)?.openingBalance) || 0,
-      }));
+      const customers = await Customer.find().lean();
+      const customerIds = customers.map((customer) => customer._id);
+      const statusById = new Map(customers.map((c) => [String(c._id), c.status]));
+    const [entries, periodPayments, creditEntries, allPayments, allAdjustments] = await Promise.all([
+        WashEntry.find({ ...periodEntryFilter, customerId: { $in: customerIds } }).lean(),
+        LedgerPayment.find({ ...periodPaymentFilter, customerId: { $in: customerIds } }).lean(),
+        WashEntry.find({
+          customerId: { $in: customerIds },
+          paymentType: "credit",
+          status: { $ne: "cancelled" },
+        }).lean(),
+        LedgerPayment.find({
+          customerId: { $in: customerIds },
+          status: { $ne: "cancelled" },
+        }).lean(),
+        AdjustmentPayment.find({
+          customerId: { $in: customerIds },
+          category: "customer",
+          status: { $ne: "cancelled" },
+        }).lean(),
+      ]);
 
-    res.json({
-      report: "Customer-wise Report",
-      fromDate,
-      toDate,
-      byCustomer,
-      summary: {
-        customers: byCustomer.length,
-        totalOpening: byCustomer.reduce((sum, row) => sum + row.openingBalance, 0),
-        totalWashes: byCustomer.reduce((sum, row) => sum + row.count, 0),
-        totalAmount: byCustomer.reduce((sum, row) => sum + row.turnover, 0),
-        totalPayments: byCustomer.reduce((sum, row) => sum + row.paid, 0),
-        totalOutstanding: byCustomer.reduce((sum, row) => sum + row.outstanding, 0)
-      }
-    });
-  } catch (error) { next(error); }
-}
+      const customerMap = new Map(customers.map((c) => [String(c._id), c]));
+      const byCustomer = buildCustomerWiseRows(customers, entries, periodPayments, creditEntries, allPayments, allAdjustments)
+        .filter((row) =>
+          statusById.get(row.customerId) === "active"
+          || row.count > 0
+          || row.paid > 0
+          || Math.abs(row.outstanding) > 0.001,
+        )
+        .map((row) => ({
+          ...row,
+          openingBalance: Number(customerMap.get(row.customerId)?.openingBalance) || 0,
+        }));
+
+      res.json({
+        report: "Customer-wise Report",
+        fromDate,
+        toDate,
+        byCustomer,
+        summary: {
+          customers: byCustomer.length,
+          totalOpening: byCustomer.reduce((sum, row) => sum + row.openingBalance, 0),
+          totalWashes: byCustomer.reduce((sum, row) => sum + row.count, 0),
+          totalAmount: byCustomer.reduce((sum, row) => sum + row.turnover, 0),
+          totalPayments: byCustomer.reduce((sum, row) => sum + row.paid, 0),
+          totalOutstanding: byCustomer.reduce((sum, row) => sum + row.outstanding, 0)
+        }
+      });
+    } catch (error) { next(error); }
+  }

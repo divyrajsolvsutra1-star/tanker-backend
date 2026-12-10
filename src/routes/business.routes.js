@@ -55,6 +55,12 @@ import {
   getBankAccountSummaries,
 } from "../controllers/finance.controller.js";
 import {
+  listAdjustmentPayments,
+  getAdjustmentPayment,
+  createAdjustmentPayment,
+  cancelAdjustmentPayment,
+} from "../controllers/adjustment.controller.js";
+import {
   listExpenses,
   getExpense,
   createExpense,
@@ -207,7 +213,10 @@ addCrud(
 );
 router.get("/settings", requirePermission("auditLogs", "read"), async (req, res, next) => {
   try {
-    const items = await Settings.find().sort({ key: 1 }).lean();
+    const items = await Settings.find({
+      recordKind: { $ne: "adjustment_payment" },
+      key: { $not: /^ADJP-/ },
+    }).sort({ key: 1 }).lean();
     // The WhatsApp gateway key is a credential; it is configured and read
     // back through /whatsapp/settings, which only ever returns it masked.
     res.json({
@@ -223,6 +232,9 @@ router.post("/settings", requirePermission("auditLogs", "update"), async (req, r
   try {
     let { key, value } = req.body || {};
     if (!key) throw Object.assign(new Error("Setting key is required."), { status: 400 });
+    if (String(key).startsWith("ADJP-")) {
+      throw Object.assign(new Error("Reserved adjustment voucher key."), { status: 400 });
+    }
     // Writing "whatsapp" here would blank the API key, which this endpoint
     // never hands out; PUT /whatsapp/settings preserves it instead.
     if (key === "whatsapp") {
@@ -322,6 +334,12 @@ router.post("/ledger/payments", requirePermission("customerLedger", "create"), c
 router.delete("/ledger/payments/:id", requirePermission("customerLedger", "delete"), cancelCustomerPayment);
 router.get("/customers/:customerId/credit-status", requirePermission("customerLedger", "read"), getCustomerCreditStatus);
 router.get("/ledger/:customerId", requirePermission("customerLedger", "read"), getCustomerLedger);
+
+router.get("/adjustments/accounts", requirePermission("adjustmentPayments", "read"), listAccounts);
+router.get("/adjustments", requirePermission("adjustmentPayments", "read"), listAdjustmentPayments);
+router.get("/adjustments/:id", requirePermission("adjustmentPayments", "read"), getAdjustmentPayment);
+router.post("/adjustments", requirePermission("adjustmentPayments", "create"), createAdjustmentPayment);
+router.delete("/adjustments/:id", requirePermission("adjustmentPayments", "delete"), cancelAdjustmentPayment);
 
 router.get("/salary/register", requirePermission("salary", "read"), getSalaryRegister);
 router.get("/salary/transactions", requirePermission("salary", "read"), listSalaryTransactions);

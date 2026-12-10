@@ -11,6 +11,7 @@ export const PERMISSION_MODULES = [
   "washStatuses",
   "receipts",
   "customerLedger",
+  "adjustmentPayments",
   "cashBank",
   "expenses",
   "employees",

@@ -3,6 +3,7 @@ import { Vehicle } from "../models/vehicle.model.js";
 import { WashType } from "../models/wash-type.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
+import { AdjustmentPayment } from "../models/adjustment-payment.model.js";
 import { Journal } from "../models/accounting.model.js";
 import { AuditLog } from "../models/audit-log.model.js";
 import { ensureDefaultAccounts } from "../config/seed-defaults.js";
@@ -122,17 +123,19 @@ export async function removeCustomer(req, res, next) {
     if (!item) throw httpError(404, "Customer not found.");
 
     // Block deletion while transactional records still reference the customer.
-    const [vehicles, rates, washEntries, payments] = await Promise.all([
+    const [vehicles, rates, washEntries, payments, adjustments] = await Promise.all([
       Vehicle.countDocuments({ customerId: item._id }),
       WashType.countDocuments({ "rates.customerId": item._id }),
       WashEntry.countDocuments({ customerId: item._id }),
       LedgerPayment.countDocuments({ customerId: item._id }),
+      AdjustmentPayment.countDocuments({ customerId: item._id }),
     ]);
     const blocking = [
       vehicles && `vehicles (${vehicles})`,
       rates && `wash-type rates (${rates})`,
       washEntries && `wash entries (${washEntries})`,
       payments && `ledger payments (${payments})`,
+      adjustments && `adjustment payments (${adjustments})`,
     ].filter(Boolean);
     if (blocking.length > 0) {
       throw httpError(409, `Cannot delete this Customer; it is referenced by ${blocking.join(", ")}. Remove those records first.`);

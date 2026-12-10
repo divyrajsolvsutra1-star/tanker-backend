@@ -1,6 +1,7 @@
 import { Account, Journal } from "../models/accounting.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
+import { AdjustmentPayment } from "../models/adjustment-payment.model.js";
 import { washEntryTotal } from "../utils/wash-billing.js";
 import { resolveCreditEntriesWithPayments } from "../utils/customer-outstanding.js";
 import { Employee } from "../models/employee.model.js";
@@ -97,6 +98,7 @@ const REGISTER_TITLES = {
   payment: "Payment Register",
   contra: "Contra Register",
   journal: "Journal Register",
+  adjustment: "Adjustment Register",
 };
 
 /** Voucher register - pass ?voucherType=receipt|payment|contra|journal. */
@@ -262,7 +264,7 @@ export async function getOverdueReport(req, res, next) {
       .lean();
 
     const overdueCustIds = [...new Set(overdueEntries.map((e) => String(e.customerId?._id ?? e.customerId)).filter(Boolean))];
-    const [custEntriesAll, custPaymentsAll] = overdueCustIds.length
+    const [custEntriesAll, custPaymentsAll, custAdjustmentsAll] = overdueCustIds.length
       ? await Promise.all([
         WashEntry.find({
           customerId: { $in: overdueCustIds },
@@ -273,8 +275,13 @@ export async function getOverdueReport(req, res, next) {
           customerId: { $in: overdueCustIds },
           status: { $ne: "cancelled" },
         }).select("customerId amount allocations unallocatedAmount status").lean(),
+        AdjustmentPayment.find({
+          customerId: { $in: overdueCustIds },
+          category: "customer",
+          status: { $ne: "cancelled" },
+        }).select("customerId category direction amount allocations unallocatedAmount status").lean(),
       ])
-      : [[], []];
+      : [[], [], []];
     const resolvedByCustomer = new Map();
     for (const custId of overdueCustIds) {
       const sample = overdueEntries.find((e) => String(e.customerId?._id ?? e.customerId) === custId);
@@ -285,6 +292,7 @@ export async function getOverdueReport(req, res, next) {
           openingBalance: opening,
           entries: custEntriesAll.filter((e) => String(e.customerId) === custId),
           payments: custPaymentsAll.filter((p) => String(p.customerId) === custId),
+          adjustments: custAdjustmentsAll.filter((a) => String(a.customerId) === custId),
         }),
       );
     }

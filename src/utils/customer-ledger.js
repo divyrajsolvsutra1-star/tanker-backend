@@ -52,6 +52,7 @@ export function buildCustomerLedgerLines({
   creditEntries = [],
   immediateEntries = [],
   payments = [],
+  adjustments = [],
 }) {
   const creditEntriesById = new Map(
     creditEntries.filter((entry) => entry._id).map((entry) => [String(entry._id), entry]),
@@ -114,6 +115,51 @@ export function buildCustomerLedgerLines({
           reference: `${payment.receiptNumber} - Cancelled`,
           debit: Number(payment.amount) || 0,
           credit: 0,
+        },
+      ];
+    }),
+    ...(adjustments || []).flatMap((adj) => {
+      if (adj.category !== "customer") return [];
+      const amount = Number(adj.amount) || 0;
+      const isCredit = adj.direction === "credit";
+      const modeLabel =
+        adj.settlementMode && adj.settlementMode !== "account"
+          ? adj.settlementMode.toUpperCase()
+          : "Account";
+      const label = isCredit
+        ? `Adjustment Credit (${modeLabel})`
+        : `Adjustment Debit (${modeLabel})`;
+      const baseEvent = {
+        date: adj.adjustmentDate,
+        type: label,
+        reference: adj.adjustmentNumber,
+        debit: isCredit ? 0 : amount,
+        credit: isCredit ? amount : 0,
+        reason: adj.reason,
+        allocationDetails:
+          adj.status === "cancelled" || !isCredit
+            ? []
+            : (adj.allocations || []).map((allocation) => {
+              const entry = creditEntriesById.get(String(allocation.washEntryId));
+              return {
+                entryNumber: entry?.entryNumber || "",
+                vehicleNumber: relationLabel(entry?.vehicleId, "vehicleNumber"),
+                amount: Number(allocation.amount) || 0,
+              };
+            }),
+      };
+      if (adj.status !== "cancelled") {
+        return [{ ...baseEvent, adjustmentId: String(adj._id) }];
+      }
+      return [
+        baseEvent,
+        {
+          date: adj.cancelledAt || adj.updatedAt || adj.adjustmentDate,
+          type: `Adjustment Reversal (${modeLabel})`,
+          reference: `${adj.adjustmentNumber} - Cancelled`,
+          debit: baseEvent.credit,
+          credit: baseEvent.debit,
+          reason: adj.cancelReason || adj.reason,
         },
       ];
     }),

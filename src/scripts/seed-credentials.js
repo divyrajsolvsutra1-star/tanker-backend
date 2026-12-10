@@ -23,6 +23,7 @@ const rolePermissions = {
     washStatuses: ["read", "update"],
     receipts: ["read"],
     employees: ["read"],
+    adjustmentPayments: ["read", "create"],
     reports: ["read"],
   },
   entry_operator: {
@@ -40,6 +41,7 @@ const rolePermissions = {
     customerLedger: ["read", "create"],
     cashBank: ["read", "create"],
     expenses: ["read", "create"],
+    adjustmentPayments: ["read", "create"],
     employees: ["read", "create"],
     accounting: ["read"],
     reports: ["read", "export"],

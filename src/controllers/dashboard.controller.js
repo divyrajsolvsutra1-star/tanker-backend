@@ -3,6 +3,7 @@ import { Vehicle } from "../models/vehicle.model.js";
 import { WashEntry } from "../models/wash-entry.model.js";
 import { Expense } from "../models/expense.model.js";
 import { LedgerPayment } from "../models/ledger-payment.model.js";
+import { AdjustmentPayment } from "../models/adjustment-payment.model.js";
 import { CashBankTransaction } from "../models/cash-bank-transaction.model.js";
 import { BankAccount } from "../models/bank-account.model.js";
 import { WashType } from "../models/wash-type.model.js";
@@ -241,7 +242,7 @@ export async function getDashboard(req, res, next) {
     const customers = allCustomers.filter((customer) => customer.status === "active");
     const openingOutstanding = allCustomers.reduce((sum, c) => sum + Number(c.openingBalance || 0), 0);
     const allCustomerIds = allCustomers.map((customer) => customer._id);
-    const [washAmount, customerPayments] = await Promise.all([
+    const [washAmount, customerPayments, customerAdjustments] = await Promise.all([
       WashEntry.aggregate([
         {
           $match: {
@@ -262,10 +263,35 @@ export async function getDashboard(req, res, next) {
           }
         },
         { $group: { _id: null, total: { $sum: "$amount" } } }
-      ])
+    ]),
+      AdjustmentPayment.aggregate([
+        {
+          $match: {
+            category: "customer",
+            status: { $ne: "cancelled" },
+            customerId: { $in: allCustomerIds },
+            adjustmentDate: { $lte: end },
+          }
+        },
+        {
+          $group: {
+            _id: null,
+            netDebit: {
+              $sum: {
+                $cond: [
+                  { $eq: ["$direction", "debit"] },
+                  "$amount",
+                  { $multiply: ["$amount", -1] },
+                ],
+              },
+            },
+          },
+        },
+      ]),
     ]);
     const totalCustomerOutstanding = openingOutstanding
       + (washAmount[0]?.total || 0)
+      + (customerAdjustments[0]?.netDebit || 0)
       - (customerPayments[0]?.total || 0);
     const todayCollections = [...payments, ...immediatePayments].reduce((sum, row) => sum + row.total, 0);
     const collectionByMethod = {};
@@ -315,7 +341,7 @@ export async function getDashboard(req, res, next) {
       ]),
       cashAccount
         ? Journal.aggregate([
-          { $match: { status: "posted", referenceType: "Manual", date: { $lte: now }, "lines.accountId": cashAccount._id } },
+          { $match: { status: "posted", referenceType: { $in: ["Manual", "AdjustmentJournal"] }, date: { $lte: now }, "lines.accountId": cashAccount._id } },
           { $unwind: "$lines" },
           { $match: { "lines.accountId": cashAccount._id } },
           { $group: { _id: null, net: { $sum: { $subtract: [{ $ifNull: ["$lines.debit", 0] }, { $ifNull: ["$lines.credit", 0] }] } } } },
@@ -354,7 +380,7 @@ export async function getDashboard(req, res, next) {
 
     const creditCustomers = customers.filter((c) => Number(c.creditLimit) > 0 && c.paymentTerms !== "immediate");
     const creditCustIds = creditCustomers.map((c) => c._id);
-    const [creditCustomerEntries, creditCustomerPayments, overdueEntries] = await Promise.all([
+    const [creditCustomerEntries, creditCustomerPayments, creditCustomerAdjustments, overdueEntries] = await Promise.all([
       creditCustIds.length
         ? WashEntry.find({
           customerId: { $in: creditCustIds },
@@ -368,6 +394,13 @@ export async function getDashboard(req, res, next) {
           status: { $ne: "cancelled" },
         }).select("customerId amount allocations unallocatedAmount status").lean()
         : Promise.resolve([]),
+      creditCustIds.length
+        ? AdjustmentPayment.find({
+          customerId: { $in: creditCustIds },
+          category: "customer",
+          status: { $ne: "cancelled" },
+        }).select("customerId category direction amount allocations unallocatedAmount status").lean()
+        : Promise.resolve([]),
       WashEntry.find({
         paymentType: "credit",
         status: { $ne: "cancelled" },
@@ -375,7 +408,7 @@ export async function getDashboard(req, res, next) {
       }).populate("customerId", "name openingBalance").lean(),
     ]);
     const overdueCustIds = [...new Set(overdueEntries.map((e) => String(e.customerId?._id || e.customerId)).filter(Boolean))];
-    const [allOverdueCustEntries, allOverdueCustPayments] = overdueCustIds.length
+    const [allOverdueCustEntries, allOverdueCustPayments, allOverdueCustAdjustments] = overdueCustIds.length
       ? await Promise.all([
         WashEntry.find({
           customerId: { $in: overdueCustIds },
@@ -386,21 +419,28 @@ export async function getDashboard(req, res, next) {
       customerId: { $in: overdueCustIds },
       status: { $ne: "cancelled" },
     }).select("customerId amount allocations unallocatedAmount status").lean(),
-    ])
-    : [[], []];
+    AdjustmentPayment.find({
+      customerId: { $in: overdueCustIds },
+      category: "customer",
+      status: { $ne: "cancelled" },
+    }).select("customerId category direction amount allocations unallocatedAmount status").lean(),
+      ])
+      : [[], [], []];
   const resolvedOverdueByCustomer = new Map();
   for (const custId of overdueCustIds) {
     const custEntries = allOverdueCustEntries.filter((e) => String(e.customerId) === custId);
     const custPayments = allOverdueCustPayments.filter((p) => String(p.customerId) === custId);
+    const custAdjustments = allOverdueCustAdjustments.filter((a) => String(a.customerId) === custId);
     const opening = Number(allCustomers.find((c) => String(c._id) === custId)?.openingBalance || 0);
-    resolvedOverdueByCustomer.set(custId, resolveCreditEntriesWithPayments({ openingBalance: opening, entries: custEntries, payments: custPayments }));
+    resolvedOverdueByCustomer.set(custId, resolveCreditEntriesWithPayments({ openingBalance: opening, entries: custEntries, payments: custPayments, adjustments: custAdjustments }));
   }
   const alerts = [];
   for (const customer of creditCustomers) {
     const custId = String(customer._id);
     const custEntries = creditCustomerEntries.filter((e) => String(e.customerId) === custId);
     const custPayments = creditCustomerPayments.filter((p) => String(p.customerId) === custId);
-    const creditUsed = calculateTrackedCreditUsage(custEntries, custPayments, customer.openingBalance);
+    const custAdjustments = creditCustomerAdjustments.filter((a) => String(a.customerId) === custId);
+    const creditUsed = calculateTrackedCreditUsage(custEntries, custPayments, customer.openingBalance, custAdjustments);
     if (creditUsed > Number(customer.creditLimit)) {
       alerts.push({ type: "credit_exceeded", customerId: customer._id, customerName: customer.name, message: `${customer.name} has exceeded its credit limit usage (₹${creditUsed.toLocaleString("en-IN")} / ₹${Number(customer.creditLimit).toLocaleString("en-IN")}).` });
     } else if (creditUsed >= Number(customer.creditLimit) * 0.8) {
@@ -408,47 +448,47 @@ export async function getDashboard(req, res, next) {
     }
   }
   const overdueByCustomer = new Map();
-    for (const entry of overdueEntries) {
-      const key = String(entry.customerId?._id || entry.customerId);
-      const rem = resolvedOverdueByCustomer.get(key)?.get(String(entry._id))?.outstanding ?? washEntryTotal(entry);
-      if (rem <= 0.001) continue;
-      const existing = overdueByCustomer.get(key) || { customerName: entry.customerId?.name || "Customer", count: 0, amount: 0 };
-      existing.count += 1;
-      existing.amount += rem;
-      overdueByCustomer.set(key, existing);
-    }
-    for (const [customerId, info] of overdueByCustomer.entries()) {
-      alerts.push({ type: "overdue", customerId, customerName: info.customerName, message: `${info.customerName} has ${info.count} overdue wash ${info.count === 1 ? "entry" : "entries"} totalling ₹${info.amount.toLocaleString("en-IN")}.` });
-    }
-    res.json({
-      period,
-      todayWashEntries: todayEntries,
-      todayVehicles: todayVehicles.length,
-      washTypeSummary: washSummary,
-      statuses: { booked: statuses.booked || 0, washing: statuses.washing || 0, completed: statuses.completed || 0, delivered: statuses.delivered || 0, cancelled: statuses.cancelled || 0 },
-      todayCollections,
-      collectionByMethod,
-      totalCustomerOutstanding,
-      cashBalance,
-      cashBalanceBreakdown,
-      bankBalances,
-      monthlyExpenses: expenses[0]?.total || 0,
-      monthlyCollections: (monthCollections[0]?.total || 0) + (monthImmediateCollections[0]?.total || 0),
-      periodCreditAmount,
-      periodCreditCount,
-      periodCreditVehicles,
-      periodExpenses: periodExpenses[0]?.total || 0,
-      expenseByCategory: expenseByCategory.map((row) => ({ category: row._id, total: row.total })),
-      topWashers: topWasherRows.map((row) => ({
-        employeeId: String(row.employeeId),
-        name: row.name,
-        status: row.status,
-        washes: row.washes,
-        revenue: row.revenue,
-      })),
-      unassignedWashes,
-      trend,
-      alerts
-    });
-  } catch (error) { next(error); }
+  for (const entry of overdueEntries) {
+    const key = String(entry.customerId?._id || entry.customerId);
+    const rem = resolvedOverdueByCustomer.get(key)?.get(String(entry._id))?.outstanding ?? washEntryTotal(entry);
+    if (rem <= 0.001) continue;
+    const existing = overdueByCustomer.get(key) || { customerName: entry.customerId?.name || "Customer", count: 0, amount: 0 };
+    existing.count += 1;
+    existing.amount += rem;
+    overdueByCustomer.set(key, existing);
+  }
+  for (const [customerId, info] of overdueByCustomer.entries()) {
+    alerts.push({ type: "overdue", customerId, customerName: info.customerName, message: `${info.customerName} has ${info.count} overdue wash ${info.count === 1 ? "entry" : "entries"} totalling ₹${info.amount.toLocaleString("en-IN")}.` });
+  }
+  res.json({
+    period,
+    todayWashEntries: todayEntries,
+    todayVehicles: todayVehicles.length,
+    washTypeSummary: washSummary,
+    statuses: { booked: statuses.booked || 0, washing: statuses.washing || 0, completed: statuses.completed || 0, delivered: statuses.delivered || 0, cancelled: statuses.cancelled || 0 },
+    todayCollections,
+    collectionByMethod,
+    totalCustomerOutstanding,
+    cashBalance,
+    cashBalanceBreakdown,
+    bankBalances,
+    monthlyExpenses: expenses[0]?.total || 0,
+    monthlyCollections: (monthCollections[0]?.total || 0) + (monthImmediateCollections[0]?.total || 0),
+    periodCreditAmount,
+    periodCreditCount,
+    periodCreditVehicles,
+    periodExpenses: periodExpenses[0]?.total || 0,
+    expenseByCategory: expenseByCategory.map((row) => ({ category: row._id, total: row.total })),
+    topWashers: topWasherRows.map((row) => ({
+      employeeId: String(row.employeeId),
+      name: row.name,
+      status: row.status,
+      washes: row.washes,
+      revenue: row.revenue,
+    })),
+    unassignedWashes,
+    trend,
+    alerts
+  });
+} catch (error) { next(error); }
 }

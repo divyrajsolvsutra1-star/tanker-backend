@@ -23,6 +23,7 @@ import { AuthSession } from "../models/auth-session.model.js";
 import { Cargo } from "../models/cargo.model.js";
 import { MonthlyTarget } from "../models/monthly-target.model.js";
 import { ReceiptShare } from "../models/receipt-share.model.js";
+import { AdjustmentPayment } from "../models/adjustment-payment.model.js";
 import { initializeDefaults } from "../config/seed-defaults.js";
 
 async function clearData() {
@@ -47,6 +48,7 @@ async function clearData() {
   const delCargos = await Cargo.deleteMany({});
   const delTargets = await MonthlyTarget.deleteMany({});
   const delReceiptShares = await ReceiptShare.deleteMany({});
+  const delAdjustments = await AdjustmentPayment.deleteMany({ recordKind: "adjustment_payment" });
 
   // Reset WashType company rates
   await WashType.updateMany({}, { rates: [] });
@@ -73,6 +75,7 @@ async function clearData() {
   console.log("- Cargo records deleted:", delCargos.deletedCount);
   console.log("- Monthly targets deleted:", delTargets.deletedCount);
   console.log("- Receipt shares deleted:", delReceiptShares.deletedCount);
+  console.log("- Adjustment payments deleted:", delAdjustments.deletedCount);
 
   const remainingUserCount = await User.countDocuments();
   console.log("\nPreserved login accounts:", remainingUserCount);
