@@ -157,7 +157,7 @@ addCrud(
 addCrud(
   "/wash-areas",
   WashArea,
-  "washTypesRates",
+  "washAreas",
   ["name", "code", "description"],
   [{ model: WashEntry, field: "washAreaId", label: "wash entries" }],
   { list: listWashAreas, get: getWashArea, create: createWashArea, update: updateWashArea },

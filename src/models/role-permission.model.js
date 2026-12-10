@@ -6,6 +6,7 @@ export const PERMISSION_MODULES = [
   "customers",
   "vehicles",
   "washTypesRates",
+  "washAreas",
   "washEntries",
   "washStatuses",
   "receipts",

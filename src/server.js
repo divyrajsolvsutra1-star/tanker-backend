@@ -10,6 +10,17 @@ function startServer() {
     console.log(`Tanker API listening on http://localhost:${env.port}`);
   });
 
+  server.on("error", (error) => {
+    if (error.code === "EADDRINUSE") {
+      console.error(
+        `Port ${env.port} is already in use by another process. Stop the other server or set a different PORT in tanker-backend/.env.`,
+      );
+    } else {
+      console.error("Tanker API server error:", error);
+    }
+    process.exit(1);
+  });
+
   let retryTimer;
   const retryDelayMs = 5000;
 

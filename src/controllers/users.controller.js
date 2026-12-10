@@ -60,7 +60,7 @@ export async function createEmployeeAccount(req, res, next) {
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
       !validatePassword(temporaryPassword)
     ) {
-      throw httpError(400, "Select an employee, enter a valid email, and provide a 6-128 character password.");
+      throw httpError(400, "Select an employee, enter a valid email, and provide a 5-128 character password.");
     }
 
     const employee = await Employee.findById(employeeId).select("name status").lean();
@@ -259,7 +259,7 @@ export async function activateUser(req, res, next) {
       throw httpError(400, "User ID is invalid.");
     }
     if (!validatePassword(password)) {
-      throw httpError(400, "Password must be between 12 and 128 characters.");
+      throw httpError(400, "Password must be between 5 and 128 characters.");
     }
 
     const user = await User.findById(id).select(
@@ -277,7 +277,7 @@ export async function activateUser(req, res, next) {
     user.invitationTokenHash = undefined;
     user.invitationExpiresAt = undefined;
     user.status = "active";
-    user.mustChangePassword = !user.employeeId;
+    user.mustChangePassword = false;
     await user.save();
     await AuthSession.deleteMany({ userId: user._id });
     await AuditLog.create({
@@ -348,7 +348,7 @@ export async function updateUserPassword(req, res, next) {
       throw httpError(404, "User not found.");
     }
     if (!validatePassword(password)) {
-      throw httpError(400, "Password must be between 6 and 128 characters.");
+      throw httpError(400, "Password must be between 5 and 128 characters.");
     }
 
     user.passwordHash = await hashPassword(password);
@@ -434,7 +434,7 @@ export async function updateUserDetails(req, res, next) {
 
     if (typeof password === "string" && password.length > 0) {
       if (!validatePassword(password)) {
-        throw httpError(400, "Password must be between 6 and 128 characters.");
+        throw httpError(400, "Password must be between 5 and 128 characters.");
       }
       user.passwordHash = await hashPassword(password);
       user.mustChangePassword = false;

@@ -10,8 +10,11 @@ import {
 import { getViewScope, hasPermission, requireAuth } from "../src/middleware/auth.js";
 import { AuthSession } from "../src/models/auth-session.model.js";
 import { normalizePermissions } from "../src/controllers/roles.controller.js";
-import { RolePermission } from "../src/models/role-permission.model.js";
+import { RolePermission, PERMISSION_MODULES } from "../src/models/role-permission.model.js";
 import { resolveSalaryEmployeeId } from "../src/controllers/finance.controller.js";
+import { activateUser } from "../src/controllers/users.controller.js";
+import { User } from "../src/models/user.model.js";
+import { AuditLog } from "../src/models/audit-log.model.js";
 
 test("password hashing verifies only the original password", async () => {
   const hash = await hashPassword("correct horse battery staple");
@@ -21,8 +24,8 @@ test("password hashing verifies only the original password", async () => {
 });
 
 test("password policy rejects values outside the supported length", () => {
-  assert.equal(validatePassword("short"), false);
-  assert.equal(validatePassword("123456"), true);
+  assert.equal(validatePassword("1234"), false);
+  assert.equal(validatePassword("12345"), true);
   assert.equal(validatePassword("long enough password"), true);
   assert.equal(validatePassword("x".repeat(129)), false);
 });
@@ -106,6 +109,11 @@ test("role permission updates migrate legacy view actions and reject unknown mod
     () => normalizePermissions({ dashboard: ["read"] }),
     { status: 400 },
   );
+  assert.equal(PERMISSION_MODULES.includes("washAreas"), true);
+  assert.deepEqual(
+    normalizePermissions({ washAreas: ["read", "create", "update", "delete"] }),
+    { washAreas: ["view_global", "create", "update", "delete"] },
+  );
 });
 
 test("requireAuth accepts Authorization Bearer tokens when third-party cookies are blocked", async () => {
@@ -152,5 +160,66 @@ test("requireAuth accepts Authorization Bearer tokens when third-party cookies a
     assert.equal(req.auth?.email, "owner@example.com");
   } finally {
     AuthSession.findOne = originalFindOne;
+  }
+});
+
+test("activateUser accepts a 5-character password without forcing a password change on login", async () => {
+  const originalFindById = User.findById;
+  const originalDeleteMany = AuthSession.deleteMany;
+  const originalAuditCreate = AuditLog.create;
+
+  const fakeUser = {
+    _id: "507f1f77bcf86cd799439011",
+    displayName: "testtt",
+    email: "testtt@example.com",
+    role: "operator",
+    status: "invited",
+    mustChangePassword: true,
+    employeeId: null,
+    createdAt: new Date("2026-01-01T00:00:00.000Z"),
+    async save() {
+      return this;
+    },
+  };
+
+  User.findById = () => ({
+    select: async () => fakeUser,
+  });
+  AuthSession.deleteMany = async () => ({ deletedCount: 0 });
+  AuditLog.create = async () => ({});
+
+  try {
+    const req = {
+      params: { id: "507f1f77bcf86cd799439011" },
+      body: { password: "12345" },
+      auth: { _id: "507f1f77bcf86cd799439012" },
+      ip: "127.0.0.1",
+    };
+    let statusCode = 200;
+    let payload = null;
+    const res = {
+      status(code) {
+        statusCode = code;
+        return this;
+      },
+      json(body) {
+        payload = body;
+        return this;
+      },
+    };
+    let nextErr = null;
+    await activateUser(req, res, (err) => {
+      nextErr = err;
+    });
+
+    assert.equal(nextErr, null);
+    assert.equal(statusCode, 200);
+    assert.equal(fakeUser.status, "active");
+    assert.equal(fakeUser.mustChangePassword, false);
+    assert.equal(payload?.user?.mustChangePassword, false);
+  } finally {
+    User.findById = originalFindById;
+    AuthSession.deleteMany = originalDeleteMany;
+    AuditLog.create = originalAuditCreate;
   }
 });
