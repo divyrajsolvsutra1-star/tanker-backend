@@ -29,6 +29,7 @@ import {
   createWashEntry,
   deleteWashEntry,
   listWashEntries,
+  nextEntryNumber,
   updateWashStatus,
   updateWashEntry,
   updateWashEntryCertificateVerification,
@@ -249,6 +250,12 @@ router.post("/settings", requirePermission("auditLogs", "update"), async (req, r
     if (key === "business" && value?.email && !isValidEmail(String(value.email).trim())) {
       throw Object.assign(new Error("Business email must be valid."), { status: 400 });
     }
+    if (key === "business" && value?.invoiceNumberPrefix !== undefined && !/^[A-Z0-9]{1,10}$/i.test(String(value.invoiceNumberPrefix).trim())) {
+      throw Object.assign(new Error("Invoice number prefix must be 1 to 10 letters or numbers."), { status: 400 });
+    }
+    if (key === "business" && value?.invoiceNumberStart !== undefined && (!Number.isInteger(Number(value.invoiceNumberStart)) || Number(value.invoiceNumberStart) < 1 || Number(value.invoiceNumberStart) > 99999)) {
+      throw Object.assign(new Error("Invoice series starting number must be between 1 and 99,999."), { status: 400 });
+    }
     if (key === "business" && value && typeof value === "object" && value.gstNumber) {
       value = { ...value, gstNumber: String(value.gstNumber).trim().toUpperCase() };
     }
@@ -257,6 +264,8 @@ router.post("/settings", requirePermission("auditLogs", "update"), async (req, r
         ...value,
         ...(value.panNumber ? { panNumber: String(value.panNumber).trim().toUpperCase() } : {}),
         ...(value.email ? { email: String(value.email).trim().toLowerCase() } : {}),
+        ...(value.invoiceNumberPrefix ? { invoiceNumberPrefix: String(value.invoiceNumberPrefix).trim().toUpperCase() } : {}),
+        ...(value.invoiceNumberStart !== undefined ? { invoiceNumberStart: Number(value.invoiceNumberStart) } : {}),
       };
     }
     const item = await Settings.findOneAndUpdate({ key }, { $set: { value } }, { upsert: true, new: true, setDefaultsOnInsert: true });
@@ -279,6 +288,27 @@ router.get("/audit-logs", requirePermission("auditLogs", "read"), async (req, re
 });
 
 router.get("/wash-entries", requirePermission("washEntries", "read"), listWashEntries);
+router.get("/wash-entries/next-number", requirePermission("washEntries", "create"), async (req, res, next) => {
+  try {
+    res.json({ entryNumber: await nextEntryNumber() });
+  } catch (error) { next(error); }
+});
+router.get("/wash-entries/check-number", requirePermission("washEntries", "read"), async (req, res, next) => {
+  try {
+    const entryNumber = String(req.query.entryNumber || "").trim().toUpperCase();
+    if (!entryNumber || entryNumber.length > 40 || !/^[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(entryNumber)) {
+      throw Object.assign(new Error("Enter a valid invoice number using letters, numbers, and hyphens."), { status: 400 });
+    }
+    const filter = { entryNumber };
+    if (req.query.excludeId) {
+      if (!/^[a-f\d]{24}$/i.test(String(req.query.excludeId))) {
+        throw Object.assign(new Error("Wash entry ID is invalid."), { status: 400 });
+      }
+      filter._id = { $ne: req.query.excludeId };
+    }
+    res.json({ available: !(await WashEntry.exists(filter)) });
+  } catch (error) { next(error); }
+});
 router.post("/wash-entries", requirePermission("washEntries", "create"), createWashEntry);
 router.get("/wash-entries/:id", requirePermission("receipts", "read"), async (req, res, next) => {
   try {

@@ -176,10 +176,21 @@ async function resolveWashAreaAndToken(washTypeId, entryDate, requestedAreaId) {
   return { washAreaId: area?._id ?? undefined, areaTokenNumber: bookedToday + 1 };
 }
 
-async function nextEntryNumber() {
+export async function nextEntryNumber() {
   const date = new Date();
   const datePrefix = `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, "0")}${String(date.getDate()).padStart(2, "0")}`;
-  return nextSequentialCode(WashEntry, "entryNumber", `TW-${datePrefix}`, 5);
+  const business = await Settings.findOne({ key: "business" }).select("value.invoiceNumberPrefix value.invoiceNumberStart").lean();
+  const prefix = String(business?.value?.invoiceNumberPrefix || "TW").trim().toUpperCase();
+  const startAt = Number(business?.value?.invoiceNumberStart) || 1;
+  return nextSequentialCode(WashEntry, "entryNumber", `${prefix}-${datePrefix}`, 5, startAt);
+}
+
+function validateEntryNumber(value) {
+  const entryNumber = String(value ?? "").trim().toUpperCase();
+  if (!entryNumber || entryNumber.length > 40 || !/^[A-Z0-9]+(?:-[A-Z0-9]+)*$/.test(entryNumber)) {
+    throw httpError(400, "Invoice number must use letters, numbers, and hyphens only (maximum 40 characters).");
+  }
+  return entryNumber;
 }
 
 /** Id of the wash area an entry belongs to, populated or not. Entries booked
@@ -433,7 +444,12 @@ export async function createWashEntry(req, res, next) {
       throw httpError(400, "A bank account is required for bank, UPI, or cheque payments.");
     }
 
-    const entryNumber = await nextEntryNumber();
+    const entryNumber = body.entryNumber !== undefined && String(body.entryNumber).trim()
+      ? validateEntryNumber(body.entryNumber)
+      : await nextEntryNumber();
+    if (await WashEntry.exists({ entryNumber })) {
+      throw httpError(409, `Invoice number ${entryNumber} is already in use.`);
+    }
     const entryDate = body.entryDate ? new Date(body.entryDate) : new Date();
     const { washAreaId, areaTokenNumber } = await resolveWashAreaAndToken(
       washType._id,
@@ -519,7 +535,12 @@ export async function createWashEntry(req, res, next) {
     }
 
     res.status(201).json({ item });
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (error?.code === 11000 && error?.keyPattern?.entryNumber) {
+      return next(httpError(409, `Invoice number ${error.keyValue?.entryNumber || ""} is already in use.`));
+    }
+    next(error);
+  }
 }
 
 /**
@@ -551,6 +572,14 @@ export async function updateWashEntry(req, res, next) {
     }
 
     const before = item.toObject();
+
+    if (body.entryNumber !== undefined) {
+      const entryNumber = validateEntryNumber(body.entryNumber);
+      if (await WashEntry.exists({ entryNumber, _id: { $ne: item._id } })) {
+        throw httpError(409, `Invoice number ${entryNumber} is already in use.`);
+      }
+      item.entryNumber = entryNumber;
+    }
 
     if (body.vehicleId !== undefined && String(body.vehicleId) !== String(item.vehicleId)) {
       const vehicle = await Vehicle.findById(body.vehicleId);
@@ -610,7 +639,12 @@ export async function updateWashEntry(req, res, next) {
     }
     const populated = await populatedQuery.lean();
     res.json({ item: populated });
-  } catch (error) { next(error); }
+  } catch (error) {
+    if (error?.code === 11000 && error?.keyPattern?.entryNumber) {
+      return next(httpError(409, `Invoice number ${error.keyValue?.entryNumber || ""} is already in use.`));
+    }
+    next(error);
+  }
 }
 
 export async function updateWashEntryCertificateVerification(req, res, next) {
